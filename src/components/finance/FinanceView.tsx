@@ -12,8 +12,8 @@ import { DealReportModal } from "@/components/modals/DealReportModal";
 import { BoxedDateNavigator } from "@/components/common/BoxedDateNavigator";
 import { PhoneInput } from "@/components/common/PhoneInput";
 import { DateInput } from "@/components/common/DateInput";
-import { formatDateTR, convertToGbp, resolveDealCurrencies, formatWithGbpConversion } from "@/lib/formatters";
-import { updateLiveExchangeRates } from "@/lib/currency";
+import { financeDate, roundMoney, getAdvisorDealMetrics, getDealAdvisors, getDealDate, isDealInPeriod } from "@/lib/financeMetrics";
+import { formatDateTR, resolveDealCurrencies, formatWithGbpConversion } from "@/lib/formatters";
 import { KKTC_DISTRICTS, getRegionsByDistrict } from "@/lib/kktcLocations";
 import {
   Calculator,
@@ -65,61 +65,6 @@ const MONTH_OPTIONS = [
   { key: "2026-12", label: "Aralık 2026", short: "Ara 26" },
 ];
 
-function getCommissionShares(d: Deal) {
-  const { commission, commCurr, commGbp, rateUsed } = resolveDealCurrencies(d);
-  const totalComm = commission;
-  const isVolkan = isVolkanDeal(d);
-
-  // Oran fallbackleri (Dış ofis, iç paylaşım veya tek danışman kuralları)
-  let fallbackAdvRate = 60;
-  let fallbackPartRate = 0;
-  let fallbackOffRate = 40;
-
-  if (isVolkan) {
-    if (d.sharingType === "external") {
-      fallbackPartRate = 50;
-      fallbackAdvRate = 50;
-      fallbackOffRate = 0;
-    } else if (d.sharingType === "internal") {
-      fallbackPartRate = 25;
-      fallbackAdvRate = 75;
-      fallbackOffRate = 0;
-    } else {
-      fallbackPartRate = 0;
-      fallbackAdvRate = 100;
-      fallbackOffRate = 0;
-    }
-  } else {
-    fallbackAdvRate = d.portfolioOrigin === "advisor" ? 60 : 50;
-    fallbackOffRate = d.portfolioOrigin === "advisor" ? 40 : 50;
-    if (d.sharingType === "external") {
-      fallbackPartRate = 50;
-      fallbackAdvRate = d.portfolioOrigin === "advisor" ? 30 : 25;
-      fallbackOffRate = d.portfolioOrigin === "advisor" ? 20 : 25;
-    } else if (d.sharingType === "internal") {
-      fallbackPartRate = 25;
-      fallbackAdvRate = d.portfolioOrigin === "advisor" ? 30 : 25;
-      fallbackOffRate = d.portfolioOrigin === "advisor" ? 45 : 50;
-    }
-  }
-
-  const advRate = isVolkan ? fallbackAdvRate : (d.advisorShareRate !== undefined ? d.advisorShareRate : fallbackAdvRate);
-  const partRate = isVolkan ? fallbackPartRate : (d.partnerShareRate !== undefined ? d.partnerShareRate : fallbackPartRate);
-  const offRate = isVolkan ? 0 : (d.officeShareRate !== undefined ? d.officeShareRate : fallbackOffRate);
-
-  const partShare = isVolkan ? Math.round((totalComm * partRate) / 100) : d.partnerShareAmount ?? Math.round((totalComm * partRate) / 100);
-  const offShare = isVolkan ? 0 : (d.officeShareAmount != null ? d.officeShareAmount : Math.round((totalComm * offRate) / 100));
-  const advShare = totalComm - partShare - offShare;
-  const toGbp = (amount: number) => commCurr === "TRY"
-    ? Math.round(amount / rateUsed)
-    : convertToGbp(amount, commCurr);
-  const offShareGbp = toGbp(offShare);
-  const partShareGbp = toGbp(partShare);
-  // Add the conversion rounding remainder to the primary advisor's share.
-  const advShareGbp = commGbp - offShareGbp - partShareGbp;
-  return { commCurr, rateUsed, advRate, offRate, partRate, advShare, offShare, partShare, advShareGbp, offShareGbp, partShareGbp };
-}
-
 export function FinanceView() {
   const {
     deals,
@@ -164,6 +109,7 @@ export function FinanceView() {
   const [editPropertyId, setEditPropertyId] = useState("");
   const [editPropertyTitle, setEditPropertyTitle] = useState("");
   const [savingDeal, setSavingDeal] = useState(false);
+  const [editManualRate, setEditManualRate] = useState("");
   const [editCurrency, setEditCurrency] = useState<Currency>("GBP");
   const [editPriceCurrency, setEditPriceCurrency] = useState<Currency>("GBP");
   const [editAgreedPrice, setEditAgreedPrice] = useState("");
@@ -185,16 +131,13 @@ export function FinanceView() {
   // İşlem Sonrası Ofis Raporu (Resmi PDF) Modalı State
   const [selectedDealForReport, setSelectedDealForReport] = useState<Deal | null>(null);
 
-  useEffect(() => {
-    updateLiveExchangeRates();
-  }, []);
-
   // === FİLTRELEME STATELERİ ===
   const [searchQuery, setSearchQuery] = useState("");
   const [dealTypeFilter, setDealTypeFilter] = useState<string>("ALL"); // ALL | sale | rent
   const [districtFilter, setDistrictFilter] = useState<string>("ALL");
   const [subRegionFilter, setSubRegionFilter] = useState<string>("ALL");
   const [propertyTypeFilter, setPropertyTypeFilter] = useState<string>("ALL");
+  const [includeOpenDeals, setIncludeOpenDeals] = useState(false);
   const [advisorFilter, setAdvisorFilter] = useState<string>("ALL"); // ALL | userId
   const [originFilter, setOriginFilter] = useState<string>("ALL"); // ALL | advisor | office
   const [periodFilter, setPeriodFilter] = useState<"ALL" | "1M" | "3M" | "6M" | "12M" | "MONTH">("ALL");
@@ -227,28 +170,11 @@ export function FinanceView() {
     }
   };
 
-  // Danışman hesabı ise sadece kendi işlemlerini ve 2. danışman olarak dahil olduğu ortak işlemleri görür; Ofis / Broker hesabı ise tüm ofisin işlemlerini görür.
-  const visibleDeals = useMemo(() => {
-    return isBroker
-      ? deals
-      : deals.filter(
-          (d) =>
-            d.createdById === currentUser.id ||
-            d.partnerAdvisorId === currentUser.id ||
-            (d.createdByName &&
-              currentUser.name &&
-              d.createdByName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()) ||
-            (d.partnerAdvisorName &&
-              currentUser.name &&
-              d.partnerAdvisorName.trim().toLowerCase() === currentUser.name.trim().toLowerCase())
-        );
-  }, [deals, isBroker, currentUser]);
-
-  // Yardımcı: İşlemin tarihini alma
-  const getDealDate = useCallback((d: Deal): Date => {
-    const raw = d.closingDate || d.paymentDue || d.createdAt;
-    return new Date(raw);
-  }, []);
+  const scopedAdvisorId = advisorFilter !== "ALL" ? advisorFilter : isBroker ? undefined : currentUser.id;
+  const visibleDeals = useMemo(() => isBroker ? deals : deals.filter((deal) => {
+    const { primary, secondary } = getDealAdvisors(deal, users);
+    return primary?.id === currentUser.id || secondary?.id === currentUser.id;
+  }), [deals, isBroker, currentUser.id, users]);
 
   // Yardımcı: İşlemin sisteme girilme sırası (Oluşturulma zamanı / ID sırası)
   const getDealCreationOrder = useCallback((d: Deal): number => {
@@ -266,10 +192,8 @@ export function FinanceView() {
   const getDealMonthKey = useCallback((d: Deal): string => {
     const dt = getDealDate(d);
     if (isNaN(dt.getTime())) return "";
-    const y = dt.getFullYear();
-    const m = String(dt.getMonth() + 1).padStart(2, "0");
-    return `${y}-${m}`;
-  }, [getDealDate]);
+    return financeDate(dt).slice(0, 7);
+  }, []);
 
   // Her ay için o ayki işlem adetleri
   const monthCounts = useMemo(() => {
@@ -368,10 +292,13 @@ export function FinanceView() {
     return Array.from(set).sort((a, b) => a.localeCompare(b, "tr"));
   }, [deals, properties]);
 
-  // Aktif Danışmanlar Listesi
+  // Geçmiş işlem sahipleri de danışman filtresinde bulunur.
   const availableAdvisors = useMemo(() => {
     return users
-      .filter((u) => u.active && !isOfficeSystemAccount(u))
+      .filter((u) => !isOfficeSystemAccount(u) && (u.active || visibleDeals.some((deal) => {
+        const { primary, secondary } = getDealAdvisors(deal, users);
+        return primary?.id === u.id || secondary?.id === u.id;
+      })))
       .sort((a, b) => a.name.localeCompare(b.name, "tr"));
   }, [users]);
 
@@ -380,6 +307,7 @@ export function FinanceView() {
     const now = new Date();
 
     return visibleDeals.filter((d) => {
+      if (!includeOpenDeals && d.stage !== "won") return false;
       // 1. Satılık / Kiralık Filtresi
       if (dealTypeFilter !== "ALL") {
         const dType = d.dealType || "sale";
@@ -418,14 +346,8 @@ export function FinanceView() {
 
       // 6. Danışman Filtresi
       if (advisorFilter !== "ALL") {
-        const adv = users.find((u) => u.id === advisorFilter);
-        const advNameNorm = adv ? adv.name.trim().toLowerCase() : "";
-        const isMatch =
-          d.createdById === advisorFilter ||
-          d.partnerAdvisorId === advisorFilter ||
-          (d.createdByName && advNameNorm && d.createdByName.trim().toLowerCase() === advNameNorm) ||
-          (d.partnerAdvisorName && advNameNorm && d.partnerAdvisorName.trim().toLowerCase() === advNameNorm);
-        if (!isMatch) return false;
+        const { primary, secondary } = getDealAdvisors(d, users);
+        if (primary?.id !== advisorFilter && secondary?.id !== advisorFilter) return false;
       }
 
       // 7. Arama Filtresi (Başlık, Mülk, Müşteri, Danışman, Adres)
@@ -442,49 +364,12 @@ export function FinanceView() {
         }
       }
 
-      // 8. Tarih Filtreleme
-      const dt = getDealDate(d);
-      if (isNaN(dt.getTime())) return true;
-
-      if (periodFilter === "MONTH" && selectedMonth) {
-        const key = getDealMonthKey(d);
-        if (key !== selectedMonth) return false;
-      } else if (periodFilter === "1M") {
-        if (dt.getFullYear() !== now.getFullYear() || dt.getMonth() !== now.getMonth()) {
-          return false;
-        }
-      } else if (periodFilter === "3M") {
-        const diffMs = now.getTime() - dt.getTime();
-        const diffDays = diffMs / (1000 * 60 * 60 * 24);
-        if (diffDays > 93 || diffDays < -30) return false;
-      } else if (periodFilter === "6M") {
-        const diffMs = now.getTime() - dt.getTime();
-        const diffDays = diffMs / (1000 * 60 * 60 * 24);
-        if (diffDays > 185 || diffDays < -30) return false;
-      } else if (periodFilter === "12M") {
-        const diffMs = now.getTime() - dt.getTime();
-        const diffDays = diffMs / (1000 * 60 * 60 * 24);
-        if (diffDays > 366 || diffDays < -30) return false;
-      }
-
-      return true;
+      const month = periodFilter === "MONTH" ? selectedMonth : null;
+      const months = periodFilter === "1M" ? 1 : periodFilter === "3M" ? 3 : periodFilter === "6M" ? 6 : periodFilter === "12M" ? 12 : null;
+      return isDealInPeriod(d, months, month, now);
     });
-  }, [
-    visibleDeals,
-    dealTypeFilter,
-    districtFilter,
-    subRegionFilter,
-    propertyTypeFilter,
-    originFilter,
-    advisorFilter,
-    properties,
-    users,
-    searchQuery,
-    periodFilter,
-    selectedMonth,
-    getDealDate,
-    getDealMonthKey,
-  ]);
+  }, [visibleDeals, includeOpenDeals, dealTypeFilter, districtFilter, subRegionFilter, propertyTypeFilter,
+    originFilter, advisorFilter, properties, users, searchQuery, periodFilter, selectedMonth]);
 
   // Sıralanmış İşlemler (Varsayılan: Sisteme girildiği sıra; İsteğe bağlı: Tarih, Anlaşılan Bedel, Toplam Komisyon)
   const sortedDeals = useMemo(() => {
@@ -503,11 +388,11 @@ export function FinanceView() {
         valA = getDealDate(a).getTime();
         valB = getDealDate(b).getTime();
       } else if (sortField === "agreedPrice") {
-        valA = resolveDealCurrencies(a).priceGbp;
-        valB = resolveDealCurrencies(b).priceGbp;
+        valA = getAdvisorDealMetrics(a, users, scopedAdvisorId).volumeGbp;
+        valB = getAdvisorDealMetrics(b, users, scopedAdvisorId).volumeGbp;
       } else if (sortField === "commissionExpected") {
-        valA = resolveDealCurrencies(a).commGbp;
-        valB = resolveDealCurrencies(b).commGbp;
+        valA = getAdvisorDealMetrics(a, users, scopedAdvisorId).productionGbp;
+        valB = getAdvisorDealMetrics(b, users, scopedAdvisorId).productionGbp;
       }
 
       if (valA === valB) {
@@ -515,36 +400,22 @@ export function FinanceView() {
       }
       return sortOrder === "asc" ? (valA > valB ? 1 : -1) : (valA < valB ? 1 : -1);
     });
-  }, [filteredDeals, sortField, sortOrder, getDealDate, getDealCreationOrder]);
+  }, [filteredDeals, sortField, sortOrder, getDealCreationOrder, users, scopedAdvisorId]);
 
-  // Filtrelenmiş Finans Özeti (Tüm Para Birimleri Canlı Kurlarla GBP'ye Çevrilerek Hesaplanır)
-  const totalAgreedGbp = filteredDeals.reduce((sum, d) => {
-    const { priceGbp } = resolveDealCurrencies(d);
-    // Belirli bir danışman filtrelendiğinde veya danışman hesabında iç paylaşımlı işlem %50 bölünerek yansır
-    const isSpecificAdvisor = advisorFilter !== "ALL" || !isBroker;
-    if (isSpecificAdvisor && d.sharingType === "internal") {
-      return sum + Math.round(priceGbp * 0.5);
-    }
-    return sum + priceGbp;
-  }, 0);
-
-  const financeTotals = filteredDeals.reduce((totals, deal) => {
-    const { commGbp } = resolveDealCurrencies(deal);
-    const { advShareGbp, offShareGbp, partShareGbp } = getCommissionShares(deal);
-    totals.totalCommissionGbp += commGbp;
-    totals.totalOfficeGbp += offShareGbp;
-    if (deal.sharingType === "external") totals.totalPartnerGbp += partShareGbp;
-    if (isBroker) {
-      totals.totalAdvisorGbp += advShareGbp + (deal.sharingType === "internal" ? partShareGbp : 0);
-    } else {
-      totals.totalAdvisorGbp += deal.partnerAdvisorId === currentUser.id ? partShareGbp : advShareGbp;
-    }
+  const closedDeals = filteredDeals.filter((deal) => deal.stage === "won");
+  const { totalAgreedGbp, totalCommissionGbp, totalAdvisorGbp, totalOfficeGbp, totalPartnerGbp } = closedDeals.reduce((totals, deal) => {
+    const metrics = getAdvisorDealMetrics(deal, users, scopedAdvisorId);
+    totals.totalAgreedGbp += metrics.volumeGbp;
+    totals.totalCommissionGbp += metrics.productionGbp;
+    totals.totalAdvisorGbp += metrics.advisorGbp;
+    totals.totalOfficeGbp += metrics.officeGbp;
+    totals.totalPartnerGbp += metrics.partnerGbp;
     return totals;
-  }, { totalCommissionGbp: 0, totalAdvisorGbp: 0, totalOfficeGbp: 0, totalPartnerGbp: 0 });
-  const { totalCommissionGbp, totalAdvisorGbp, totalOfficeGbp, totalPartnerGbp } = financeTotals;
+  }, { totalAgreedGbp: 0, totalCommissionGbp: 0, totalAdvisorGbp: 0, totalOfficeGbp: 0, totalPartnerGbp: 0 });
 
   // Filtreleri sıfırlama
   const handleResetFilters = () => {
+    setIncludeOpenDeals(false);
     setSearchQuery("");
     setDealTypeFilter("ALL");
     setDistrictFilter("ALL");
@@ -566,6 +437,7 @@ export function FinanceView() {
     (subRegionFilter !== "ALL" ? 1 : 0) +
     (propertyTypeFilter !== "ALL" ? 1 : 0) +
     (advisorFilter !== "ALL" ? 1 : 0) +
+    (includeOpenDeals ? 1 : 0) +
     (originFilter !== "ALL" ? 1 : 0) +
     (periodFilter !== "ALL" ? 1 : 0) +
     (selectedMonth !== "" ? 1 : 0);
@@ -583,6 +455,7 @@ export function FinanceView() {
     setEditPropertyTitle(deal.propertyTitle || deal.title || "");
     const { commCurr, priceCurr } = resolveDealCurrencies(deal);
     setEditCurrency(commCurr);
+    setEditManualRate(deal.manualExchangeRate?.toString() ?? "");
     setEditPriceCurrency(priceCurr);
     setEditAgreedPrice(deal.agreedPrice.toString());
     setEditCommissionAmount(deal.commissionExpected?.toString() ?? "");
@@ -603,7 +476,7 @@ export function FinanceView() {
     setEditPartnerAdvisorId(deal.partnerAdvisorId || "");
     setEditStage(deal.stage);
     setEditPaymentDue(
-      deal.closingDate || deal.paymentDue || (deal.createdAt ? deal.createdAt.split("T")[0] : "")
+      deal.paymentDue || deal.closingDate || (deal.createdAt ? deal.createdAt.split("T")[0] : "")
     );
     const dealAdvisorId =
       !deal.createdById || isOfficeSystemAccount({ id: deal.createdById, name: deal.createdByName })
@@ -678,13 +551,35 @@ export function FinanceView() {
     }
   }
 
-  const editCalculatedAdvisorShare = Math.round(editCalculatedCommission * editAdvisorRate);
-  const editCalculatedOfficeShare = Math.round(editCalculatedCommission * editOfficeRate);
-  const editCalculatedPartnerShare = Math.round(editCalculatedCommission * editPartnerRate);
+  const allocationChanged = editingDeal && (
+    editSharingType !== (editingDeal.sharingType ?? "none") ||
+    editOrigin !== (editingDeal.portfolioOrigin ?? "advisor") ||
+    editAdvisorId !== editingDeal.createdById
+  );
+  if (editingDeal && !allocationChanged) {
+    editAdvisorRate = (editingDeal.advisorShareRate ?? editAdvisorRate * 100) / 100;
+    editOfficeRate = (editingDeal.officeShareRate ?? editOfficeRate * 100) / 100;
+    editPartnerRate = (editingDeal.partnerShareRate ?? editPartnerRate * 100) / 100;
+  }
+  const recalculateShares = allocationChanged || editCalculatedCommission !== editingDeal?.commissionExpected;
+  const editCalculatedOfficeShare = recalculateShares
+    ? roundMoney(editCalculatedCommission * editOfficeRate) : editingDeal?.officeShareAmount ?? 0;
+  const editCalculatedPartnerShare = recalculateShares
+    ? roundMoney(editCalculatedCommission * editPartnerRate) : editingDeal?.partnerShareAmount ?? 0;
+  const editCalculatedAdvisorShare = recalculateShares
+    ? roundMoney(editCalculatedCommission - editCalculatedOfficeShare - editCalculatedPartnerShare)
+    : editingDeal?.advisorShareAmount ?? 0;
 
   const handleSaveEditDeal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDeal || savingDeal) return;
+    const manualExchangeRate = editManualRate.trim()
+      ? Number(editManualRate.trim().replace(",", "."))
+      : null;
+    if (manualExchangeRate !== null && (!Number.isFinite(manualExchangeRate) || manualExchangeRate <= 0)) {
+      alert("1 GBP karşılığını TL olarak sıfırdan büyük bir sayı girin.");
+      return;
+    }
     const agreedNumVal = Number(editAgreedPrice) || 0;
     const calcComm = editCalculatedCommission;
 
@@ -738,12 +633,12 @@ export function FinanceView() {
       currency: editCurrency,
       priceCurrency: editPriceCurrency,
       commissionCurrency: editCurrency,
+      manualExchangeRate,
       agreedPrice: agreedNumVal,
-      offeredPrice: agreedNumVal,
-      deposit: 0,
-      commissionRate: editCommissionRate,
+      offeredPrice: editingDeal.agreedPrice === agreedNumVal ? editingDeal.offeredPrice : agreedNumVal,
+      commissionRate: editingDeal.commissionExpected === calcComm ? editingDeal.commissionRate : editCommissionRate,
       commissionExpected: calcComm,
-      commissionReceived: calcComm,
+      commissionReceived: editingDeal.commissionExpected === calcComm ? editingDeal.commissionReceived : calcComm,
       isHistorical: isHist,
       portfolioOrigin: editOrigin,
       sharingType: editSharingType,
@@ -767,12 +662,11 @@ export function FinanceView() {
         : undefined,
       stage: editStage,
       paymentDue: editPaymentDue,
-      closingDate: editPaymentDue,
       createdById: selectedAdvisor.id,
       createdByName: selectedAdvisor.name,
       archiveDocumentUrl: editArchiveUrl,
       archiveDocumentName: editArchiveName,
-    });
+    }, editingDeal);
 
     setSavingDeal(false);
     if (saved) setEditingDeal(null);
@@ -867,7 +761,7 @@ export function FinanceView() {
                 <TrendingUp className="w-4 h-4 text-[#00adb5]" />
               </div>
               <div className="text-xl font-bold font-mono text-[#1d2566] mt-2">
-                {filteredDeals.length} <span className="text-xs font-normal text-slate-500">İşlem</span>
+                {closedDeals.length} <span className="text-xs font-normal text-slate-500">İşlem</span>
               </div>
               <div className="text-[11px] font-mono text-slate-500 mt-1">
                 {isBroker ? "Kapanan toplam işlem adedi" : "Kişisel kapanan işlem adediniz"}
@@ -877,7 +771,7 @@ export function FinanceView() {
             <div className="sharp-card p-4 border-t-3 border-t-[#1d2566]">
               <div className="flex items-center justify-between text-xs font-mono mb-2">
                 <span className="font-bold text-[#1d2566] px-2 py-0.5 bg-slate-100 border border-slate-200 uppercase">
-                  {isBroker ? "Toplam Satış Hacmi (GBP)" : "Kişisel Satış Hacmim (GBP)"}
+                  {isBroker ? "Toplam İşlem Hacmi (GBP)" : "Kişisel İşlem Hacmim (GBP)"}
                 </span>
                 <Building className="w-4 h-4 text-[#1d2566]" />
               </div>
@@ -902,7 +796,7 @@ export function FinanceView() {
                 <span className="text-xs font-normal text-slate-500">GBP</span>
               </div>
               <div className="text-[11px] font-mono text-emerald-600 mt-1">
-                {isBroker ? "Tahsil edilen toplam komisyon" : "İşlemlerinizden üretilen brüt komisyon"}
+                {isBroker ? "Kapanan işlemlerin brüt komisyonu" : "İşlemlerinizden üretilen brüt komisyon"}
               </div>
             </div>
 
@@ -977,6 +871,10 @@ export function FinanceView() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <label className="flex items-center gap-1.5 text-xs text-slate-700">
+                  <input type="checkbox" checked={includeOpenDeals} onChange={(event) => setIncludeOpenDeals(event.target.checked)} />
+                  Teklif ve kayıpları göster
+                </label>
                 {/* Satılık / Kiralık Durumu Segment Toggle */}
                 <div className="inline-flex items-center bg-slate-100 p-0.5 border border-slate-200">
                   {[
@@ -1472,7 +1370,7 @@ export function FinanceView() {
                     title="Toplam komisyona göre sırala (Tıklayarak Azalan / Artan değiştirin)"
                   >
                     <div className="flex items-center gap-1.5">
-                      <span>Toplam Komisyon</span>
+                      <span>{scopedAdvisorId ? "Üretilen Komisyon" : "Toplam Komisyon"}</span>
                       {sortField === "commissionExpected" ? (
                         sortOrder === "desc" ? (
                           <ArrowDown className="w-3.5 h-3.5 text-[#00adb5]" />
@@ -1493,11 +1391,13 @@ export function FinanceView() {
               <tbody className="divide-y divide-slate-100">
                 {sortedDeals.map((d) => {
                   const isVolkan = isVolkanDeal(d);
-                  const { commCurr, rateUsed, advRate, offRate, partRate, advShare, offShare, partShare,
-                    advShareGbp, offShareGbp, partShareGbp } = getCommissionShares(d);
+                  const metrics = getAdvisorDealMetrics(d, users, scopedAdvisorId);
+                  const { primary, secondary } = getDealAdvisors(d, users);
+                  const { commCurr, commissionRate, advRate, offRate, partRate, advShare, offShare, partShare,
+                    advShareGbp, offShareGbp, partShareGbp } = metrics;
 
-                  const rawDate = d.closingDate || d.paymentDue || d.createdAt;
-                  const formattedDate = rawDate ? formatDateTR(rawDate) : "—";
+                  const date = getDealDate(d);
+                  const formattedDate = Number.isFinite(date.getTime()) ? formatDateTR(financeDate(date)) : "—";
 
                   return (
                     <tr key={d.id} className="hover:bg-slate-50/80 transition">
@@ -1618,8 +1518,11 @@ export function FinanceView() {
                       {/* 5. Anlaşılan Bedel */}
                       <td className="py-3 px-4 font-mono font-bold text-[#1d2566]">
                         {(() => {
-                          const { priceCurr, priceGbp, rateUsed } = resolveDealCurrencies(d);
-                          const formatted = formatWithGbpConversion(d.agreedPrice || 0, priceCurr, rateUsed, priceGbp);
+                          const { priceCurr, priceGbp, priceRate } = metrics;
+                          if (metrics.volumeGbp !== priceGbp) {
+                            return <span title={"İşlem toplamı " + priceGbp.toLocaleString("tr-TR") + " GBP"}>{metrics.volumeGbp.toLocaleString("tr-TR")} GBP</span>;
+                          }
+                          const formatted = formatWithGbpConversion(d.agreedPrice || 0, priceCurr, priceRate, priceGbp);
                           return (
                             <div>
                               <span>{formatted.primary}</span>
@@ -1636,8 +1539,11 @@ export function FinanceView() {
                       {/* 6. Toplam Komisyon */}
                       <td className="py-3 px-4 font-mono font-bold text-slate-900">
                         {(() => {
-                          const { commission, commCurr, commGbp, rateUsed } = resolveDealCurrencies(d);
-                          const formatted = formatWithGbpConversion(commission, commCurr, rateUsed, commGbp);
+                          const { commission, commCurr, commGbp, commissionRate } = metrics;
+                          if (metrics.productionGbp !== commGbp) {
+                            return <span title={"İşlem toplamı " + commGbp.toLocaleString("tr-TR") + " GBP"}>{metrics.productionGbp.toLocaleString("tr-TR")} GBP</span>;
+                          }
+                          const formatted = formatWithGbpConversion(commission, commCurr, commissionRate, commGbp);
                           return (
                             <div>
                               <span className="text-[#1d2566]">{formatted.primary}</span>
@@ -1653,21 +1559,27 @@ export function FinanceView() {
 
                       {/* 7. Hakediş Dağılımı */}
                       <td className="py-3 px-4 font-mono text-[11px] space-y-0.5">
-                        {(() => {
-                          const advFormatted = formatWithGbpConversion(advShare, commCurr, rateUsed, advShareGbp);
-                          const offFormatted = formatWithGbpConversion(offShare, commCurr, rateUsed, offShareGbp);
-                          const partFormatted = formatWithGbpConversion(partShare, commCurr, rateUsed, partShareGbp);
+                        {scopedAdvisorId ? (
+                          <>
+                            <div className="font-bold text-[#007e85]">Hak ediş: {metrics.advisorGbp.toLocaleString("tr-TR")} GBP</div>
+                            {isBroker && <div>Ofis payı: {metrics.officeGbp.toLocaleString("tr-TR")} GBP</div>}
+                            {isBroker && metrics.partnerGbp > 0 && <div>Dış ortak: {metrics.partnerGbp.toLocaleString("tr-TR")} GBP</div>}
+                          </>
+                        ) : (() => {
+                          const advFormatted = formatWithGbpConversion(advShare, commCurr, commissionRate, advShareGbp);
+                          const offFormatted = formatWithGbpConversion(offShare, commCurr, commissionRate, offShareGbp);
+                          const partFormatted = formatWithGbpConversion(partShare, commCurr, commissionRate, partShareGbp);
 
                           return (
                             <>
                               <div
                                 className={
-                                  d.createdById === currentUser.id
+                                  primary?.id === currentUser.id
                                     ? "text-emerald-700 font-bold bg-emerald-50 px-1 py-0.5 border border-emerald-200"
                                     : "text-[#00adb5] font-bold"
                                 }
                               >
-                                GD1 {d.createdById === currentUser.id ? "(Siz)" : ""}: {advFormatted.primary}{" "}
+                                {primary?.name ?? d.createdByName ?? "GD1"}{primary?.id === currentUser.id ? " (Siz)" : ""}: {advFormatted.primary}{" "}
                                 {advFormatted.conversionNote && (
                                   <span className="text-[10px] text-slate-500 font-normal">
                                     {advFormatted.conversionNote}{" "}
@@ -1689,13 +1601,13 @@ export function FinanceView() {
                               {partShare > 0 && (
                                 <div
                                   className={
-                                    d.partnerAdvisorId === currentUser.id
+                                    secondary?.id === currentUser.id
                                       ? "text-emerald-700 font-bold bg-emerald-50 px-1 py-0.5 border border-emerald-200"
                                       : "text-[#00adb5] font-bold"
                                   }
                                 >
                                   {d.sharingType === "internal"
-                                    ? `GD2 ${d.partnerAdvisorId === currentUser.id ? "(Siz)" : ""}: `
+                                    ? `${secondary?.name ?? d.partnerAdvisorName ?? "GD2"}${secondary?.id === currentUser.id ? " (Siz)" : ""}: `
                                     : "Ortak: "}
                                   {partFormatted.primary}{" "}
                                   {partFormatted.conversionNote && (
@@ -2094,11 +2006,11 @@ export function FinanceView() {
                             const p = Number(editAgreedPrice) || 0;
                             const comm = editDealType === "rent" ? p : Math.round(p * 0.05);
                             setEditCommissionAmount(comm.toString());
-                            setEditCurrency(editPriceCurrency);
                             setEditCommissionRate(editDealType === "rent" ? 100 : 5);
                           }}
                           className="text-[9.5px] px-1.5 py-0.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 rounded font-semibold cursor-pointer"
-                          title="Fiyat üzerinden standart komisyon hesapla"
+                          disabled={editCurrency !== editPriceCurrency}
+                          title="Bedel ve komisyon aynı para birimindeyse standart komisyonu hesapla"
                         >
                           {editDealType === "rent" ? "%100 Hesapla" : "%5 Hesapla"}
                         </button>
@@ -2127,6 +2039,20 @@ export function FinanceView() {
                   </div>
                 </div>
 
+                {(editCurrency === "TRY" || editPriceCurrency === "TRY") && (
+                  <div className="space-y-1">
+                    <label className="block text-slate-600 font-mono text-[11px] font-semibold" htmlFor="edit-manual-gbp-rate">
+                      Manuel kur (1 GBP kaç TL?)
+                    </label>
+                    <input id="edit-manual-gbp-rate" type="text" inputMode="decimal" value={editManualRate}
+                      onChange={(event) => setEditManualRate(event.target.value)}
+                      className="sharp-input w-44 p-2" placeholder="Otomatik kapanış kuru" />
+                    <p className="text-[11px] text-slate-600">
+                      {editingDeal.exchangeRate ? "Kayıtlı kapanış kuru " + editingDeal.exchangeRate.toLocaleString("tr-TR") + " TL. " : ""}
+                      Manuel değer kaydedildiğinde bu işlem için kullanılır.
+                    </p>
+                  </div>
+                )}
                 {/* Portföy Menşei & Standart Komisyon Oranı */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
                   <div>

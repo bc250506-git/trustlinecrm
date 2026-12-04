@@ -618,7 +618,9 @@ export function AddHistoricalDealModal({
   };
 
   // TEKLİ: Kaydet ve Bitir
-  const handleSingleSubmit = (e: React.FormEvent) => {
+  const [savingArchive, setSavingArchive] = useState(false);
+
+  const handleSingleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
     const priceNum = parseFloat(closingPrice) || parseFloat(listingPrice) || 0;
@@ -699,7 +701,11 @@ export function AddHistoricalDealModal({
       createdAt: new Date(closingDate || reportDate || new Date()).toISOString(),
     };
 
-    addDeal(histDeal);
+    if (savingArchive) return;
+    setSavingArchive(true);
+    const saved = await addDeal(histDeal);
+    setSavingArchive(false);
+    if (!saved) return;
     alert("Geçmiş işlem başarıyla dijital arşive ve finans sistemine kaydedildi!");
     onClose();
   };
@@ -882,22 +888,25 @@ export function AddHistoricalDealModal({
   };
 
   // Toplu Kaydetme
-  const handleSaveAllBatchDeals = () => {
+  const handleSaveAllBatchDeals = async () => {
+    if (savingArchive) return;
     const readyItems = batchItems.filter((it) => it.status === "done" && it.dealData && it.selected);
     if (readyItems.length === 0) {
       alert("Kaydedilecek taranmış ve seçili işlem bulunamadı.");
       return;
     }
 
-    let saved = 0;
+    setSavingArchive(true);
+    const savedItems = new Set<typeof readyItems[number]>();
     for (const item of readyItems) {
-      if (item.dealData) {
-        addDeal(item.dealData);
-        saved++;
-      }
+      if (item.dealData && await addDeal(item.dealData)) savedItems.add(item);
     }
 
+    setSavingArchive(false);
+    const saved = savedItems.size;
     setBatchSavedCount(saved);
+    setBatchItems((items) => items.filter((item) => !savedItems.has(item)));
+    if (saved !== readyItems.length) return;
     alert(`Tebrikler! ${saved} adet geçmiş fiziki işlem başarıyla sisteme aktarıldı ve finansa işlendi.`);
     onClose();
   };
@@ -1702,6 +1711,7 @@ export function AddHistoricalDealModal({
 
                   <button
                     type="submit"
+                    disabled={savingArchive}
                     className="sharp-btn-primary px-5 py-2 text-xs font-bold shadow-xs transition flex items-center gap-1.5 cursor-pointer text-white"
                   >
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
@@ -2064,7 +2074,7 @@ export function AddHistoricalDealModal({
                   <button
                     type="button"
                     onClick={handleSaveAllBatchDeals}
-                    disabled={batchItems.filter((i) => i.status === "done" && i.selected).length === 0}
+                    disabled={savingArchive || batchItems.filter((i) => i.status === "done" && i.selected).length === 0}
                     className="px-5 py-2 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition flex items-center gap-1.5 cursor-pointer"
                   >
                     <CheckCircle2 className="w-4 h-4 text-emerald-200" />

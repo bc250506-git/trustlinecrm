@@ -1,5 +1,5 @@
 import { CustomerCategory, PropertyStatus, Currency, Deal } from "./types";
-import { convertCurrency, normalizeCurrency } from "./currency";
+import { convertCurrency, DEFAULT_RATES, normalizeCurrency } from "./currency";
 
 /**
  * Müşteri kategorisi (BUYER, SELLER, TENANT) Türkçe gösterim
@@ -391,29 +391,27 @@ export function resolveDealCurrencies(d: Deal): {
   commission: number;
   commGbp: number;
   priceGbp: number;
-  rateUsed: number;
+  priceRate: number;
+  commissionRate: number;
+  commissionToGbp: (amount: number) => number;
 } {
-  const priceCurr = normalizeCurrency(d.priceCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
+  const priceCurr = normalizeCurrency(!d.agreedPrice && !d.offeredPrice ? d.askingPriceCurrency : undefined)
+    ?? normalizeCurrency(d.priceCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
   const commCurr = normalizeCurrency(d.commissionCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
 
-  // İşlem girildiği andaki kilitli kur (varsa o, yoksa güncel referans 67.11)
-  let dealRate = d.exchangeRate;
-  if (!dealRate && d.notes && d.notes.includes('"exchangeRate"')) {
-    try {
-      const match = d.notes.match(/"exchangeRate":\s*([0-9.]+)/);
-      if (match) dealRate = parseFloat(match[1]);
-    } catch {}
-  }
-  const rateUsed = dealRate && Number.isFinite(dealRate) && dealRate > 0 ? dealRate : 67.11;
+  const savedRate = d.manualExchangeRate ?? d.exchangeRate ?? Number(d.notes?.match(/"exchangeRate":\s*([0-9.]+)/)?.[1]);
+  const gbpRate = Number.isFinite(savedRate) && savedRate > 0 ? savedRate : d.closingRates?.GBP ?? DEFAULT_RATES.GBP;
+  const rates = { ...DEFAULT_RATES, ...d.closingRates, GBP: gbpRate };
+  const getRate = (currency: Currency) => rates.GBP / rates[currency];
+  const priceRate = getRate(priceCurr);
+  const commissionRate = getRate(commCurr);
 
-  let priceGbp: number;
-  if (priceCurr === "GBP") {
-    priceGbp = d.agreedPrice || d.offeredPrice || d.askingPrice || 0;
-  } else if (priceCurr === "TRY") {
-    priceGbp = Math.round((d.agreedPrice || d.offeredPrice || d.askingPrice || 0) / rateUsed);
-  } else {
-    priceGbp = convertToGbp(d.agreedPrice || d.offeredPrice || d.askingPrice || 0, priceCurr);
-  }
+  const convert = (amount: number, currency: Currency, rate: number) => {
+    if (currency === "GBP") return amount;
+    return d.closingRates || d.manualExchangeRate ? Math.round((amount / rate) * 100) / 100 : Math.round(amount / rate);
+  };
+  const priceGbp = convert(d.agreedPrice || d.offeredPrice || d.askingPrice || 0, priceCurr, priceRate);
+  const commissionToGbp = (amount: number) => convert(amount, commCurr, commissionRate);
 
   const commExpected =
     d.commissionExpected !== undefined && d.commissionExpected !== null
@@ -422,16 +420,10 @@ export function resolveDealCurrencies(d: Deal): {
       ? d.agreedPrice * (d.dealType === "rent" ? 1.0 : 0.05)
       : 0;
 
-  let commGbp: number;
-  if (commCurr === "GBP") {
-    commGbp = commExpected;
-  } else if (commCurr === "TRY") {
-    commGbp = Math.round(commExpected / rateUsed);
-  } else {
-    commGbp = convertToGbp(commExpected, commCurr);
-  }
-
-  return { priceCurr, commCurr, commission: commExpected, commGbp, priceGbp, rateUsed };
+  return {
+    priceCurr, commCurr, commission: commExpected, commGbp: commissionToGbp(commExpected),
+    priceGbp, priceRate, commissionRate, commissionToGbp,
+  };
 }
 
 /**
@@ -462,27 +454,10 @@ export function formatWithGbpConversion(
     };
   }
 
-  const rate = customRate || 67.11;
-  const rateRounded = Math.round(rate);
-  const gbpAmount =
-    lockedGbp !== undefined && lockedGbp !== null
-      ? lockedGbp
-      : curr === "TRY"
-      ? Math.round(amount / rate)
-      : convertToGbp(amount, curr);
-
-  let formula = "";
-  if (curr === "TRY") {
-    formula = `÷${rateRounded}=${gbpAmount.toLocaleString("tr-TR")} GBP`;
-  } else if (curr === "USD") {
-    formula = `÷1.33=${gbpAmount.toLocaleString("tr-TR")} GBP`;
-  } else if (curr === "EUR") {
-    formula = `÷1.20=${gbpAmount.toLocaleString("tr-TR")} GBP`;
-  } else {
-    formula = `=${gbpAmount.toLocaleString("tr-TR")} GBP`;
-  }
-
-  const conversionNote = `(${formula})`;
+  const rate = customRate ?? DEFAULT_RATES.GBP / DEFAULT_RATES[curr];
+  const gbpAmount = lockedGbp ?? Math.round(amount / rate);
+  const conversionNote = "(÷" + rate.toLocaleString("tr-TR", { maximumFractionDigits: 5 }) +
+    "=" + gbpAmount.toLocaleString("tr-TR") + " GBP)";
   return {
     primary,
     conversionNote,

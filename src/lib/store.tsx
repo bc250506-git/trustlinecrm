@@ -1,5 +1,6 @@
 "use client";
 
+import { normalizeCurrency } from "./currency";
 import React, { createContext, useContext, useState, useEffect, useRef } from "react";
 import {
   User,
@@ -56,6 +57,7 @@ import {
   updatePropertyPublication,
   updateRentalActivity,
   decodeDeal,
+  getDealForEdit,
   seedAllDataToSupabase,
 } from "./supabase/db";
 import {
@@ -144,9 +146,9 @@ interface StoreContextType {
   deleteFollowUp: (id: string, deleteFutureGroup?: boolean) => boolean;
   postponeFollowUp: (id: string) => void;
   completeFollowUp: (id: string, outcome: string, feedback?: string) => void;
-  updateDealStage: (id: string, newStage: "offer" | "won" | "lost", closingNotes?: string) => void;
-  addDeal: (deal: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => void;
-  updateDeal: (id: string, updates: Partial<Deal>) => Promise<boolean>;
+  updateDealStage: (id: string, newStage: "offer" | "won" | "lost", closingNotes?: string) => Promise<boolean>;
+  addDeal: (deal: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => Promise<boolean>;
+  updateDeal: (id: string, updates: Partial<Deal>, editBase?: Deal) => Promise<boolean>;
   deleteDeal: (id: string) => boolean;
   addRentalContract: (contract: Omit<RentalContract, "id" | "createdAt" | "payments"> & { payments?: RentalMonthPayment[] }) => RentalContract;
   updateRentalContract: (id: string, updates: Partial<RentalContract>) => boolean;
@@ -456,6 +458,8 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     loadFromStorage(FOLLOWUPS_STORAGE_KEY, initialFollowUps)
   );
 
+  const hasCloudDeals = useRef(false);
+  const confirmedDealWrites = useRef(new Set<string>());
   const [deals, setDeals] = useState<Deal[]>(() => {
     const raw = loadFromStorage(DEALS_STORAGE_KEY, initialDeals);
     const deleted = getDeletedIds(DELETED_DEALS_KEY);
@@ -554,7 +558,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
 
     // Sayfa açılır açılmaz IndexedDB'den arşivli / form fotoğraflı geçmiş işlemleri hemen (0ms) yükle
     idbGet<Deal[]>("trustline_crm_deals_v2").then((cached) => {
-      if (cached && Array.isArray(cached) && cached.length > 0) {
+      if (!hasCloudDeals.current && cached && Array.isArray(cached) && cached.length > 0) {
         const deletedDeals = getDeletedIds(DELETED_DEALS_KEY);
         const validCached = cached.filter((d) => !deletedDeals.has(d.id));
         setDeals((prev) => {
@@ -693,7 +697,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     ])
       .then(([custRes, propRes, dealsRes, rentRes, mandRes, followRes]) => {
         if (!isMounted) return;
-        const deletedDealIds = getDeletedIds(DELETED_DEALS_KEY);
         const deletedMandateIds = getDeletedIds(DELETED_MANDATES_KEY);
         const deletedRentalIds = getDeletedIds(DELETED_RENTALS_KEY);
         const deletedPropertyIds = getDeletedIds(DELETED_PROPERTIES_KEY);
@@ -816,56 +819,19 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
         }
 
         if (dealsRes.status === "fulfilled" && Array.isArray(dealsRes.value)) {
-          const cloudDeals = dealsRes.value;
-          const filteredDeals = cloudDeals
-            .filter((d) => !deletedDealIds.has(d.id))
+          hasCloudDeals.current = true;
+          const cloudDeals = dealsRes.value
+            .filter((deal) => !getDeletedIds(DELETED_DEALS_KEY).has(deal.id))
             .map(normalizeVolkanDeal);
-
-          setDeals((prev) => {
-            const localMap = new Map(prev.map((d) => [d.id, d]));
-            const mergedMap = new Map<string, Deal>();
-
-            // 1. Buluttan gelen işlemler (yerel arşiv dökümanı ve geçmiş flag'lerini koruyarak birleştir)
-            for (const cd of filteredDeals) {
-              const ld = localMap.get(cd.id);
-              if (!ld) {
-                mergedMap.set(cd.id, cd);
-              } else {
-                mergedMap.set(cd.id, {
-                  ...ld,
-                  ...cd,
-                  isHistorical: cd.isHistorical ?? ld.isHistorical,
-                  reportDate: cd.reportDate || ld.reportDate,
-                  archiveDocumentUrl: cd.archiveDocumentUrl || ld.archiveDocumentUrl,
-                  archiveDocumentName: cd.archiveDocumentName || ld.archiveDocumentName,
-                  priceCurrency: cd.priceCurrency || ld.priceCurrency || "GBP",
-                  commissionCurrency: cd.commissionCurrency || ld.commissionCurrency || "GBP",
-                  currency: cd.commissionCurrency || cd.currency || ld.currency || "GBP",
-                });
-              }
-            }
-
-            // 2. Henüz buluta yansımamış yerel işlemler (yeni girilen geçmiş/arşiv işlemleri vb.)
-            for (const ld of prev) {
-              if (!mergedMap.has(ld.id) && !deletedDealIds.has(ld.id)) {
-                mergedMap.set(ld.id, ld);
-                saveDeal(ld).catch(() => {});
-              }
-            }
-
-            const merged = Array.from(mergedMap.values());
-            idbSet("trustline_crm_deals_v2", merged);
-            try {
-              localStorage.setItem(DEALS_STORAGE_KEY, JSON.stringify(merged));
-            } catch {}
-            return merged;
-          });
-
-          // Silinmiş eski bulut kayıtlarını temizle
-          cloudDeals.forEach((d) => {
-            if (deletedDealIds.has(d.id)) {
-              deleteDealFromDb(d.id).catch(() => {});
-            }
+          setDeals((previous) => {
+            const local = new Map(previous.map((deal) => [deal.id, deal]));
+            const merged = cloudDeals.map((deal) => {
+              const existing = local.get(deal.id);
+              if (existing && (existing.financeRevision ?? 0) > (deal.financeRevision ?? 0)) return existing;
+              return deal;
+            });
+            const cloudIds = new Set(merged.map((deal) => deal.id));
+            return merged.concat(previous.filter((deal) => confirmedDealWrites.current.has(deal.id) && !cloudIds.has(deal.id)));
           });
         }
 
@@ -977,12 +943,13 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
         } else if (table === "deals" && newRecord) {
           const deletedDealIds = getDeletedIds(DELETED_DEALS_KEY);
           if (deletedDealIds.has(newRecord.id)) {
-            deleteDealFromDb(newRecord.id).catch(() => {});
             return;
           }
           const normalizedRecord = normalizeVolkanDeal(decodeDeal(newRecord));
+          confirmedDealWrites.current.add(normalizedRecord.id);
           setDeals((prev) => {
             const existing = prev.find((d) => d.id === normalizedRecord.id);
+            if (existing && (existing.financeRevision ?? 0) > (normalizedRecord.financeRevision ?? 0)) return prev;
             const updatedRecord: Deal = {
               ...existing,
               ...normalizedRecord,
@@ -1044,6 +1011,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
             setProperties((prev) => prev.filter((p) => p.id !== deletedId));
           } else if (table === "deals") {
             addDeletedId(DELETED_DEALS_KEY, deletedId);
+            confirmedDealWrites.current.delete(deletedId);
             setDeals((prev) => prev.filter((d) => d.id !== deletedId));
           } else if (table === "rentals") {
             addDeletedId(DELETED_RENTALS_KEY, deletedId);
@@ -2310,24 +2278,13 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       })
     );
 
-    // 4. Bu portföye bağlı fırsat/işlemleri iptal et
-    setDeals((prev) =>
-      prev.map((d) => {
-        if (d.stage !== "lost" && d.propertyId === id) {
-          const upd: Deal = {
-            ...d,
-            stage: "lost",
-            closingNotes: d.closingNotes
-              ? `${d.closingNotes} (Portföy silinmesi nedeniyle sistemce iptal edildi)`
-              : "Portföy silinmesi nedeniyle sistemce iptal edildi",
-          };
-          saveDeal(upd).catch(() => {});
-          return upd;
-        }
-        return d;
-      })
-    );
-
+    // Tarihsel finans kayıtları, bağlı portföy silinse de kapanmış olarak kalır.
+    for (const deal of deals) {
+      if (deal.stage === "offer" && deal.propertyId === id) {
+        const closingNotes = [deal.closingNotes, "Portföy silinmesi nedeniyle teklif kapatıldı."].filter(Boolean).join(" ");
+        void updateDeal(deal.id, { stage: "lost", closingNotes });
+      }
+    }
     // 5. Bu portföye bağlı açık randevu ve takipleri kapat
     setFollowUps((prev) =>
       prev.map((f) => {
@@ -2825,73 +2782,37 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
   // Deals
   const updateDealStage = (
     id: string,
-    newStage: "offer" | "won" | "lost",
+    stage: "offer" | "won" | "lost",
     closingNotes?: string
-  ) => {
-    let targetDeal: Deal | undefined = deals.find((d) => d.id === id);
+  ) => updateDeal(id, {
+    stage,
+    ...(closingNotes ? { closingNotes } : {}),
+    ...(stage !== "offer" ? { closingDate: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Nicosia" }) } : {}),
+  });
 
-    setDeals((prev) =>
-      prev.map((d) => {
-        if (d.id !== id) return d;
-        const updated: Deal = {
-          ...d,
-          stage: newStage,
-          closingNotes: closingNotes || d.closingNotes,
-          closingDate:
-            newStage === "won" || newStage === "lost"
-              ? new Date().toISOString().split("T")[0]
-              : d.closingDate,
-        };
-        targetDeal = updated;
-        saveDeal(updated).catch(() => {});
-        return updated;
-      })
-    );
+  async function lockClosingRates(deal: Deal): Promise<boolean> {
+    const price = normalizeCurrency(deal.priceCurrency ?? deal.currency) ?? "GBP";
+    const commission = normalizeCurrency(deal.commissionCurrency ?? deal.currency) ?? "GBP";
+    if (deal.stage !== "won" || (price === "GBP" && commission === "GBP") || deal.closingRates) return true;
+    const existingRate = deal.manualExchangeRate ?? deal.exchangeRate;
+    if (existingRate && existingRate > 0 && [price, commission].every((currency) => currency === "TRY" || currency === "GBP")) return true;
 
-    // EĞER İŞLEM KAZANILDIYSA (WON) BAĞLI PORTFÖYÜ PASİFE ÇEK VE KİRA TAKİBE EKLE
-    if (newStage === "won" && targetDeal) {
-      const deal = targetDeal;
-      const targetPropId = deal.propertyId;
-      const targetPropTitle = normText(deal.propertyTitle || deal.title);
-      const isRent = deal.dealType === "rent";
-      const newStatus: PropertyStatus = isRent ? "RENTED" : "SOLD";
-
-      setProperties((prev) =>
-        prev.map((p) => {
-          // İkiz ilan koruması: Kiralık ise satılık olan eş bozulmaz, satılık ise kiralık olan eş bozulmaz
-          if (isRent && p.listingType === "sale") return p;
-          if (!isRent && p.listingType === "rent") return p;
-
-          const pTitleNorm = normText(p.title);
-          const isMatch =
-            Boolean(targetPropId && p.id === targetPropId) ||
-            Boolean(!targetPropId && targetPropTitle && pTitleNorm === targetPropTitle && targetPropTitle.length >= 6);
-
-          if (isMatch && p.status !== newStatus) {
-            const updatedP: Property = {
-              ...p,
-              status: newStatus,
-              updatedAt: new Date().toISOString(),
-            };
-            saveProperty(updatedP).catch(() => {});
-            return updatedP;
-          }
-          return p;
-        })
-      );
-
-      if (isRent) {
-        autoCreateRentalContractFromDeal(deal);
-      }
-    } else if (newStage === "lost" && targetDeal) {
-      if (targetDeal.dealType === "rent") {
-        autoRemoveRentalContractFromDeal(targetDeal.id);
-      }
-      restorePropertyAvailabilityIfNoActiveDealsOrRentals(targetDeal.propertyId, targetDeal.propertyTitle || targetDeal.title);
+    const date = deal.closingDate || new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Nicosia" });
+    try {
+      const response = await fetch("/api/closing-rates?date=" + encodeURIComponent(date));
+      if (!response.ok) throw new Error("Missing official closing rates");
+      const { rates } = await response.json();
+      deal.closingDate = date;
+      deal.closingRates = rates;
+      deal.exchangeRate ??= rates.GBP;
+      return true;
+    } catch {
+      alert(date + " için resmi KKTCMB kuru alınamadı. İşlem kaydedilmedi. Lütfen tekrar deneyin.");
+      return false;
     }
-  };
+  }
 
-  const addDeal = (dealData: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => {
+  const addDeal = async (dealData: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => {
     let finalCreatedById = isBroker ? dealData.createdById : currentUser.id;
     let finalCreatedByName = isBroker ? dealData.createdByName : currentUser.name;
 
@@ -2944,6 +2865,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     const newDeal: Deal = {
       ...dealData,
       id: `deal-${Date.now()}`,
+      financeRevision: 1,
       createdAt: dealData.createdAt || dealDateIso,
       createdById: finalCreatedById,
       createdByName: finalCreatedByName,
@@ -2954,6 +2876,12 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       partnerShareRate: partRate,
       partnerShareAmount: partAmount,
     };
+    if (!await lockClosingRates(newDeal)) return false;
+    if (!await saveDeal(newDeal)) {
+      alert("İşlem Supabase’e kaydedilemedi.");
+      return false;
+    }
+    confirmedDealWrites.current.add(newDeal.id);
     removeDeletedId(DELETED_DEALS_KEY, newDeal.id);
     setDeals((prev) => {
       const updated = [newDeal, ...prev.filter((d) => d.id !== newDeal.id)];
@@ -2965,7 +2893,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       }
       return updated;
     });
-    saveDeal(newDeal).catch(() => {});
 
     // İŞLEM KAPANDIĞINDA BAĞLI PORTFÖYÜ DERHAL AKTİFTEN PASİFE ÇEK (SOLD veya RENTED)
     // DİKKAT: Geçmiş/Fiziki arşiv işlemleri (isHistorical) aktif CRM portföylerine ve müşteri havuzuna işlenmez!
@@ -3030,11 +2957,27 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       };
       setNotifications((prev) => [notif, ...prev]);
     }
+    return true;
   };
 
-  const updateDeal = async (id: string, updates: Partial<Deal>): Promise<boolean> => {
-    const deal = deals.find((d) => d.id === id);
-    if (!deal) return false;
+  const updateDeal = async (id: string, updates: Partial<Deal>, editBase?: Deal): Promise<boolean> => {
+    const base = await getDealForEdit(id);
+    if (!base) {
+      alert("Supabase’den güncel işlem alınamadı. Düzenlemedeki değerler açık kaldı.");
+      return false;
+    }
+    const { deal } = base;
+    if (editBase && (
+      (editBase.financeRevision ?? 0) !== (deal.financeRevision ?? 0) ||
+      normalizeCurrency(editBase.priceCurrency ?? editBase.currency) !== deal.priceCurrency ||
+      normalizeCurrency(editBase.commissionCurrency ?? editBase.currency) !== deal.commissionCurrency ||
+      editBase.agreedPrice !== deal.agreedPrice || editBase.commissionExpected !== deal.commissionExpected ||
+      (editBase.manualExchangeRate ?? null) !== (deal.manualExchangeRate ?? null)
+    )) {
+      setDeals((previous) => previous.map((item) => item.id === id ? deal : item));
+      alert("Bu kayıt açıldığından beri değişmiş. Yeni değerleri görmek için işlemi tekrar açın.");
+      return false;
+    }
     if (!canManageDeal(deal)) {
       alert("Bu satış/komisyon anlaşması size ait değildir. Yalnızca sahibi veya ofis düzenleyebilir.");
       return false;
@@ -3090,11 +3033,17 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       };
     }
 
-    const updatedDeal: Deal = { ...deal, ...updates, ...extraUpdates };
-    if (!await saveDeal(updatedDeal)) {
-      alert("İşlem Supabase’e kaydedilemedi. Lütfen bağlantıyı kontrol edip tekrar deneyin.");
+    const updatedDeal: Deal = { ...deal, ...updates, ...extraUpdates, financeRevision: (deal.financeRevision ?? 0) + 1 };
+    if (updatedDeal.stage === "won" && deal.stage !== "won") {
+      updatedDeal.closingDate = updates.closingDate || new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Nicosia" });
+    }
+    if (!await lockClosingRates(updatedDeal)) return false;
+    if (!await saveDeal(updatedDeal, base)) {
+      alert("Supabase kaydı doğrulanamadı. Kayıt başka bir oturumda değişmiş olabilir. Düzenlemeyi kapatmadan önce değerlerinizi kontrol edin.");
       return false;
     }
+
+    confirmedDealWrites.current.add(id);
 
     // Broker onayı verildiğinde (önceden onaysızken şimdi onaylandıysa)
     if (updates.brokerApproval === true && !deal.brokerApproval) {

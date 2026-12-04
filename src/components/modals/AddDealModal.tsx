@@ -425,8 +425,11 @@ export function AddDealModal({
 
   const internalPartnerUser = users.find((u) => u.id === formPartnerAdvisorId);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const [savingDeal, setSavingDeal] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingDeal) return;
     if (!formPropertyId) {
       alert("Lütfen işlem kapatılacak portföyü seçin veya '+ Yeni Portföy' butonu ile ekleyin.");
       return;
@@ -462,7 +465,8 @@ export function AddDealModal({
     );
     const resolvedPropertyId = selectedProp ? selectedProp.id : (formPropertyId || undefined);
 
-    addDeal({
+    setSavingDeal(true);
+    const saved = await addDeal({
       title: titleToUse,
       dealNumber: formDealNumber || undefined,
       dealType: formDealType,
@@ -519,6 +523,9 @@ export function AddDealModal({
       createdByName: assignedUser.name,
       notes: formNotes || "İşlem kapama formu üzerinden kaydedildi.",
     });
+
+    setSavingDeal(false);
+    if (!saved) return;
 
     // Portföy Durumu ve Mal Sahibi Güncellemesi (Aktiften Pasife Çekme)
     const propToUpdateId = resolvedPropertyId || formPropertyId;
@@ -1593,6 +1600,7 @@ export function AddDealModal({
 
             <button
               type="submit"
+              disabled={savingDeal}
               className="sharp-btn-primary px-4 sm:px-6 py-2.5 font-bold text-white shadow-sm cursor-pointer flex items-center gap-1.5 sm:gap-2 text-xs uppercase tracking-wider"
             >
               <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />

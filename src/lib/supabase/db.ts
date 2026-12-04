@@ -267,16 +267,16 @@ const SUPABASE_DEAL_COLUMNS = new Set([
   "archiveDocumentUrl", "archiveDocumentName"
 ]);
 
-export async function getDeals(): Promise<Deal[]> {
+export async function getDeals(): Promise<Deal[] | null> {
   try {
     const { data, error } = await supabase.from("deals").select("*");
 
     if (error || !data) {
-      return [];
+      return null;
     }
     return data.map(decodeDeal);
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -293,9 +293,9 @@ function readDealMetadata(notes?: string | null) {
 export function decodeDeal(row: Deal & Record<string, unknown>): Deal {
   const { metadata, notes } = readDealMetadata(row.notes);
   const legacyCurrency = normalizeCurrency(row.currency);
-  const priceCurrency = normalizeCurrency(metadata?.priceCurrency ?? row.priceCurrency ?? row.price_currency)
+  const priceCurrency = normalizeCurrency(row.priceCurrency ?? row.price_currency ?? metadata?.priceCurrency)
     ?? (legacyCurrency === "TRY" ? "GBP" : legacyCurrency) ?? "GBP";
-  const commissionCurrency = normalizeCurrency(metadata?.commissionCurrency ?? row.commissionCurrency ?? row.commission_currency)
+  const commissionCurrency = normalizeCurrency(row.commissionCurrency ?? row.commission_currency ?? metadata?.commissionCurrency)
     ?? legacyCurrency ?? "GBP";
   return {
     ...row,
@@ -304,14 +304,41 @@ export function decodeDeal(row: Deal & Record<string, unknown>): Deal {
     archiveDocumentName: metadata?.archiveDocumentName ?? row.archiveDocumentName ?? row.archive_document_name as string | undefined,
     archiveDocumentUrl: metadata?.archiveDocumentUrl ?? row.archiveDocumentUrl ?? row.archive_document_url as string | undefined,
     exchangeRate: metadata?.exchangeRate ?? row.exchangeRate,
+    manualExchangeRate: metadata?.manualExchangeRate ?? null,
+    financeRevision: metadata?.financeRevision ?? 0,
+    closingRates: metadata?.closingRates ?? row.closingRates,
     currency: commissionCurrency,
     priceCurrency,
+    askingPriceCurrency: normalizeCurrency(metadata?.askingPriceCurrency),
     commissionCurrency,
     notes: notes ?? undefined,
   };
 }
 
-export async function saveDeal(deal: Partial<Deal>): Promise<boolean> {
+const revisionPrefix = '[HISTORICAL:{"financeRevision":';
+
+export async function getDealForEdit(id: string) {
+  try {
+    const { data, error } = await supabase.from("deals").select("*").eq("id", id).single();
+    if (error || !data) return null;
+    return {
+      deal: decodeDeal(data),
+      notesIsNull: data.notes == null,
+      columns: {
+        currency: data.currency,
+        priceCurrency: data.priceCurrency,
+        commissionCurrency: data.commissionCurrency,
+        agreedPrice: data.agreedPrice,
+        commissionExpected: data.commissionExpected,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+type DealEditBase = NonNullable<Awaited<ReturnType<typeof getDealForEdit>>>;
+export async function saveDeal(deal: Partial<Deal>, base?: DealEditBase): Promise<boolean> {
   try {
     const isHist = Boolean(
       deal.isHistorical ||
@@ -322,11 +349,15 @@ export async function saveDeal(deal: Partial<Deal>): Promise<boolean> {
     const priceCurrency = normalizeCurrency(deal.priceCurrency) ?? normalizeCurrency(deal.currency);
     const commissionCurrency = normalizeCurrency(deal.commissionCurrency) ?? normalizeCurrency(deal.currency);
     const metadata = {
+      financeRevision: deal.financeRevision,
+      manualExchangeRate: deal.manualExchangeRate,
       isHistorical: isHist,
       reportDate: deal.reportDate,
       archiveDocumentName: deal.archiveDocumentName,
       exchangeRate: deal.exchangeRate,
+      closingRates: deal.closingRates,
       priceCurrency,
+      askingPriceCurrency: deal.askingPriceCurrency,
       commissionCurrency,
     };
     const encodeNotes = (fields: object) => "[HISTORICAL:" + JSON.stringify(fields) + "]" + (rawNotes ? "\n" + rawNotes : "");
@@ -340,8 +371,35 @@ export async function saveDeal(deal: Partial<Deal>): Promise<boolean> {
     }
     Object.assign(cleanPayload, { notes: encodeNotes(metadata), currency: commissionCurrency, priceCurrency, commissionCurrency });
     for (;;) {
-      const { error } = await supabase.from("deals").upsert(cleanPayload).select("id").single();
-      if (!error) return true;
+      let write;
+      if (base) {
+        let update = supabase.from("deals").update(cleanPayload).eq("id", base.deal.id);
+        const revision = base.deal.financeRevision ?? 0;
+        if (revision > 0) {
+          update = update.like("notes", revisionPrefix + revision + ",%");
+        } else if (base.notesIsNull) {
+          update = update.is("notes", null);
+        } else {
+          update = update.not("notes", "like", revisionPrefix + "%");
+        }
+        for (const [field, value] of Object.entries(base.columns)) {
+          if (value !== undefined) update = value === null ? update.is(field, null) : update.eq(field, value);
+        }
+        write = update;
+      } else {
+        write = supabase.from("deals").insert(cleanPayload);
+      }
+      const { data, error } = await write.select("id,notes,currency,agreedPrice,commissionExpected").single();
+      if (!error) {
+        const saved = readDealMetadata(data?.notes).metadata;
+        return data?.id === deal.id && data.currency === commissionCurrency &&
+          Number(data.agreedPrice) === Number(deal.agreedPrice) &&
+          Number(data.commissionExpected) === Number(deal.commissionExpected) &&
+          saved?.priceCurrency === priceCurrency &&
+          saved?.commissionCurrency === commissionCurrency &&
+          saved?.financeRevision === deal.financeRevision &&
+          (saved?.manualExchangeRate ?? null) === (deal.manualExchangeRate ?? null);
+      }
       const missing = error.code === "PGRST204" && error.message.match(/'([^']+)' column/)?.[1];
       if (!missing || !Object.prototype.hasOwnProperty.call(cleanPayload, missing) ||
           !(Object.prototype.hasOwnProperty.call(metadata, missing) || missing === "archiveDocumentUrl")) {
@@ -747,11 +805,15 @@ export async function seedAllDataToSupabase(data: {
       const cleanDeals = data.deals.map((deal) => {
         const isHist = Boolean(deal.isHistorical);
         let payloadNotes = deal.notes || "";
-        if (isHist && !payloadNotes.startsWith("[HISTORICAL:")) {
+        if ((isHist || deal.closingRates || deal.exchangeRate || deal.financeRevision) && !payloadNotes.startsWith("[HISTORICAL:")) {
           const meta = {
-            isHistorical: true,
+            financeRevision: deal.financeRevision,
+            manualExchangeRate: deal.manualExchangeRate,
+            isHistorical: isHist,
             reportDate: deal.reportDate,
             archiveDocumentName: deal.archiveDocumentName,
+            exchangeRate: deal.exchangeRate,
+            closingRates: deal.closingRates,
           };
           payloadNotes = `[HISTORICAL:${JSON.stringify(meta)}]` + (deal.notes ? `\n${deal.notes}` : "");
         }
@@ -759,7 +821,7 @@ export async function seedAllDataToSupabase(data: {
         for (const [key, val] of Object.entries(deal)) {
           if (SUPABASE_DEAL_COLUMNS.has(key)) clean[key] = val;
         }
-        if (isHist) clean.notes = payloadNotes;
+        if (isHist || deal.closingRates || deal.exchangeRate || deal.financeRevision) clean.notes = payloadNotes;
         return clean;
       });
       const { error: dealErr } = await supabase.from("deals").upsert(cleanDeals);

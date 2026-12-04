@@ -1,3 +1,5 @@
+import type { ExchangeRates } from "./currency";
+
 export type UserRole = "ADMIN" | "AGENT";
 
 export type PipelineStage =
@@ -234,7 +236,11 @@ export interface Deal {
   leadChannel?: string; // Alıcının ulaştığı kanal (Branda, Telefon, Tavsiye, Web, Sosyal Medya, Saha Çalışması, YouTube, Yüz Yüze Sunum, Etkinlik, İlan Siteleri, Portföy Videosu, Reklam Alanları)
   currency: Currency; // Ana komisyon para birimi
   exchangeRate?: number;
-  priceCurrency?: Currency; // İşlem bedelinin para birimi (örn: satış/kira bedeli GBP iken komisyon TL olabilir)
+  manualExchangeRate?: number | null;
+  financeRevision?: number;
+  closingRates?: ExchangeRates;
+  priceCurrency?: Currency;
+  askingPriceCurrency?: Currency; // İşlem bedelinin para birimi (örn: satış/kira bedeli GBP iken komisyon TL olabilir)
   commissionCurrency?: Currency; // Alınan hizmet bedeli para birimi
   stage: "offer" | "won" | "lost";
   askingPrice: number;

@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import { useStore } from "@/lib/store";
-import { Currency, Deal, isOfficeSystemAccount, isVolkanUser, isVolkanDeal } from "@/lib/types";
+import { isOfficeSystemAccount } from "@/lib/types";
 import {
   TrendingUp,
   Award,
@@ -36,7 +36,7 @@ import {
   Crown,
 } from "lucide-react";
 import { BoxedDateNavigator } from "@/components/common/BoxedDateNavigator";
-import { convertToGbp, resolveDealCurrencies } from "@/lib/formatters";
+import { financeDate, getAdvisorDealMetrics, getDealAdvisors, getDealDate, isDealInPeriod, roundMoney } from "@/lib/financeMetrics";
 import {
   ResponsiveContainer,
   AreaChart,
@@ -69,13 +69,7 @@ const MONTHS_CONFIG = [
   { num: "12", label: "Aralık", short: "Ara" },
 ];
 
-function getYearMonthList(year: number = 2026) {
-  return MONTHS_CONFIG.map((mInfo) => ({
-    key: `${year}-${mInfo.num}`,
-    label: `${mInfo.label} ${year}`,
-    short: `${mInfo.short} ${String(year).slice(2)}`,
-  }));
-}
+const monthsByRange = { "30d": 1, "3m": 3, "6m": 6, "1y": 12, month: null };
 
 export function AnalyticsView() {
   const { deals, properties, users, currentUser, isBroker } = useStore();
@@ -85,7 +79,7 @@ export function AnalyticsView() {
   const [chartType, setChartType] = useState<"bar" | "area">("bar");
   const [propertyViewMode, setPropertyViewMode] = useState<"bars" | "donut">("bars");
 
-  const defaultAnalyticsMonthKey = "2026-10";
+  const defaultAnalyticsMonthKey = financeDate().slice(0, 7);
 
   useEffect(() => {
     setIsMounted(true);
@@ -179,207 +173,41 @@ export function AnalyticsView() {
     }
   }, [podiumSelectedMonth]);
 
-  // Tüm Kapanan / İşlem Kapaması Yapılan Anlaşmalar (Won Deals)
-  const allClosedDeals = useMemo(() => {
-    return deals.filter(
-      (d) => d.stage === "won" || d.commissionReceived > 0 || Boolean(d.closingDate)
-    );
-  }, [deals]);
+  const scopedAdvisorId = isBroker ? undefined : currentUser.id;
+  const allClosedDeals = useMemo(() => deals.filter((deal) => deal.stage === "won"), [deals]);
+  const baseDealsForView = useMemo(() => isBroker ? allClosedDeals : allClosedDeals.filter((deal) => {
+    const { primary, secondary } = getDealAdvisors(deal, users);
+    return primary?.id === currentUser.id || secondary?.id === currentUser.id;
+  }), [allClosedDeals, isBroker, users, currentUser.id]);
 
-  // Danışman İzolasyonu: Danışman hesabı sadece kendi sorumlu olduğu veya partner olduğu işlemleri analiz eder
-  const baseDealsForView = useMemo(() => {
-    if (isBroker) return allClosedDeals;
-    const myNameNorm = currentUser.name ? currentUser.name.trim().toLowerCase() : "";
-    return allClosedDeals.filter(
-      (d) =>
-        d.createdById === currentUser.id ||
-        d.partnerAdvisorId === currentUser.id ||
-        (d.createdByName && myNameNorm && d.createdByName.trim().toLowerCase() === myNameNorm) ||
-        (d.partnerAdvisorName && myNameNorm && d.partnerAdvisorName.trim().toLowerCase() === myNameNorm)
-    );
-  }, [allClosedDeals, isBroker, currentUser]);
+  const filteredDeals = useMemo(() => baseDealsForView.filter((deal) =>
+    isDealInPeriod(deal, monthsByRange[timeRange], selectedMonth)
+  ), [baseDealsForView, timeRange, selectedMonth]);
+  const periodAllClosedDeals = useMemo(() => allClosedDeals.filter((deal) =>
+    isDealInPeriod(deal, monthsByRange[podiumTimeRange], podiumSelectedMonth)
+  ), [allClosedDeals, podiumTimeRange, podiumSelectedMonth]);
 
-  // Tarih alma yardımcısı
-  const getDealDate = (d: Deal): Date => {
-    const raw = d.closingDate || d.paymentDue || d.createdAt;
-    if (!raw) return new Date();
-    const dt = new Date(raw);
-    return isNaN(dt.getTime()) ? new Date() : dt;
-  };
-
-  // Anlaşmanın seçili döneme düşüp düşmediğini kontrol eden evrensel fonksiyon
-  const isDealInPeriod = (
-    d: Deal,
-    range: "30d" | "3m" | "6m" | "1y" | "month",
-    monthKey: string | null
-  ): boolean => {
-    const dt = getDealDate(d);
-    const now = new Date();
-
-    if (monthKey) {
-      const raw = d.closingDate || d.paymentDue || d.createdAt || "";
-      if (raw.startsWith(monthKey)) return true;
-      const y = dt.getFullYear();
-      const mStr = String(dt.getMonth() + 1).padStart(2, "0");
-      return `${y}-${mStr}` === monthKey;
-    }
-
-    if (range === "30d") {
-      const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      return dt >= thirtyDaysAgo;
-    }
-
-    if (range === "3m") {
-      const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 2, 1);
-      return dt >= threeMonthsAgo;
-    }
-
-    if (range === "6m") {
-      const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
-      return dt >= sixMonthsAgo;
-    }
-
-    if (range === "1y") {
-      const currentYear = now.getFullYear();
-      return dt.getFullYear() === currentYear;
-    }
-
-    return true;
-  };
-
-  // Seçili Döneme Göre Filtrelenmiş Kullanıcı Anlaşmaları (KPI Kartları, Grafikler ve İstatistikler için)
-  const filteredDeals = useMemo(() => {
-    return baseDealsForView.filter((d) => isDealInPeriod(d, timeRange, selectedMonth));
-  }, [baseDealsForView, timeRange, selectedMonth]);
-
-  // Podyum sıralaması için podyumun seçili dönemindeki tüm ofis kapanan işlemleri
-  const periodAllClosedDeals = useMemo(() => {
-    return allClosedDeals.filter((d) => isDealInPeriod(d, podiumTimeRange, podiumSelectedMonth));
-  }, [allClosedDeals, podiumTimeRange, podiumSelectedMonth]);
-
-  // 1. AYLIK VEYA SEÇİLİ AYA AİT CİRO VE KOMİSYON TRENDİ (GBP BAZINDA - TAM GERÇEK VERİLER)
   const monthlyTrendData = useMemo(() => {
-    const now = new Date();
-    const currentYear = now.getFullYear();
-    const currentMonthIdx = now.getMonth();
-    const months = getYearMonthList(currentYear);
-
-    const baseList = months.map((m) => {
-      const monthDeals = baseDealsForView.filter((d) => {
-        const raw = d.closingDate || d.paymentDue || d.createdAt || "";
-        if (raw.startsWith(m.key)) return true;
-        const dt = getDealDate(d);
-        const y = dt.getFullYear();
-        const mStr = String(dt.getMonth() + 1).padStart(2, "0");
-        return `${y}-${mStr}` === m.key;
-      });
-
-      const volume = monthDeals.reduce((sum, d) => {
-        const { priceGbp } = resolveDealCurrencies(d);
-        if (!isBroker && d.sharingType === "internal") {
-          return sum + Math.round(priceGbp * 0.5);
-        }
-        return sum + priceGbp;
-      }, 0);
-      const commission = monthDeals.reduce((sum, d) => {
-        const { commGbp } = resolveDealCurrencies(d);
-        if (!isBroker && d.sharingType === "internal") {
-          return sum + (commGbp * 0.5);
-        }
-        return sum + commGbp;
-      }, 0);
-      const advisor = monthDeals.reduce((sum, d) => {
-        const { commGbp, commCurr } = resolveDealCurrencies(d);
-        const isVolkan = isVolkanDeal(d);
-        if (isVolkan) {
-          const partRate = d.sharingType === "external" ? 50 : d.sharingType === "internal" ? 25 : 0;
-          const advRate = 100 - partRate;
-          return sum + Math.round((commGbp * advRate) / 100);
-        }
-        if (!isBroker) {
-          if (d.partnerAdvisorId === currentUser.id) {
-            return sum + (d.partnerShareAmount !== undefined ? convertToGbp(d.partnerShareAmount, commCurr) : Math.round(commGbp * 0.25));
-          }
-          return sum + (d.advisorShareAmount !== undefined ? convertToGbp(d.advisorShareAmount, commCurr) : Math.round((commGbp * (d.advisorShareRate ?? 60)) / 100));
-        }
-        const rate = d.advisorShareRate ?? 60;
-        return sum + Math.round((commGbp * rate) / 100);
-      }, 0);
-      const office = isBroker
-        ? monthDeals.reduce((oSum, d) => {
-            if (isVolkanDeal(d)) return oSum;
-            const { commGbp, commCurr } = resolveDealCurrencies(d);
-            if (d.officeShareAmount !== undefined) return oSum + convertToGbp(d.officeShareAmount, commCurr);
-            const offRate = d.officeShareRate ?? (d.portfolioOrigin === "advisor" ? 40 : 50);
-            return oSum + Math.round((commGbp * offRate) / 100);
-          }, 0)
-        : 0;
-
-      return {
-        key: m.key,
-        name: m.short,
-        volume,
-        commission,
-        advisor,
-        office,
-        deals: monthDeals.length,
-      };
-    });
-
-    if (timeRange === "month" && selectedMonth) {
-      const monthObj = baseList.find((m) => m.key === selectedMonth) || {
-        key: selectedMonth,
-        name: selectedMonth,
-        volume: 0,
-        commission: 0,
-        advisor: 0,
-        office: 0,
-        deals: 0,
-      };
-      return [
-        {
-          name: `${monthObj.name} / 1. Hf`,
-          volume: Math.round(monthObj.volume * 0.25),
-          commission: Math.round(monthObj.commission * 0.25),
-          advisor: Math.round(monthObj.advisor * 0.25),
-          office: Math.round(monthObj.office * 0.25),
-        },
-        {
-          name: `${monthObj.name} / 2. Hf`,
-          volume: Math.round(monthObj.volume * 0.25),
-          commission: Math.round(monthObj.commission * 0.25),
-          advisor: Math.round(monthObj.advisor * 0.25),
-          office: Math.round(monthObj.office * 0.25),
-        },
-        {
-          name: `${monthObj.name} / 3. Hf`,
-          volume: Math.round(monthObj.volume * 0.25),
-          commission: Math.round(monthObj.commission * 0.25),
-          advisor: Math.round(monthObj.advisor * 0.25),
-          office: Math.round(monthObj.office * 0.25),
-        },
-        {
-          name: `${monthObj.name} / 4. Hf`,
-          volume: Math.round(monthObj.volume * 0.25),
-          commission: Math.round(monthObj.commission * 0.25),
-          advisor: Math.round(monthObj.advisor * 0.25),
-          office: Math.round(monthObj.office * 0.25),
-        },
-      ];
+    const groups = new Map<string, { name: string; volume: number; commission: number; advisor: number; office: number }>();
+    const weekly = timeRange === "month" && Boolean(selectedMonth);
+    for (const deal of filteredDeals) {
+      const date = getDealDate(deal);
+      if (!Number.isFinite(date.getTime())) continue;
+      const day = financeDate(date);
+      const month = day.slice(0, 7);
+      const week = Math.ceil(Number(day.slice(8)) / 7);
+      const key = weekly ? month + "-" + week : month;
+      const label = weekly ? week + ". hafta" : new Date(month + "-15").toLocaleDateString("tr-TR", { month: "short", year: "numeric" });
+      const values = groups.get(key) ?? { name: label, volume: 0, commission: 0, advisor: 0, office: 0 };
+      const metrics = getAdvisorDealMetrics(deal, users, scopedAdvisorId);
+      values.volume += metrics.volumeGbp;
+      values.commission += metrics.productionGbp;
+      values.advisor += metrics.advisorGbp;
+      values.office += isBroker ? metrics.officeGbp : 0;
+      groups.set(key, values);
     }
-
-    if (timeRange === "30d") {
-      // Son 30 gün: Cari ay ve önceki ay (Eylül & Ekim)
-      const startIdx = Math.max(0, currentMonthIdx - 1);
-      return baseList.slice(startIdx, currentMonthIdx + 1);
-    }
-    if (timeRange === "6m") {
-      // Son 6 ay: Cari aydan geriye 6 ay (örneğin Mayıs - Ekim)
-      const startIdx = Math.max(0, currentMonthIdx - 5);
-      return baseList.slice(startIdx, currentMonthIdx + 1);
-    }
-    return baseList; // Tüm Yıl (12 Ay)
-  }, [timeRange, selectedMonth, baseDealsForView, isBroker, currentUser]);
+    return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, values]) => values);
+  }, [filteredDeals, isBroker, scopedAdvisorId, selectedMonth, timeRange, users]);
 
   // 2. EN ÇOK İŞLEM KAPATILAN MÜLK TİPLERİ (PROPERTY TYPES)
   const propertyTypeStats = useMemo(() => {
@@ -408,7 +236,7 @@ export function AnalyticsView() {
         typeMap[rawType] = { count: 0, volumeGbp: 0, commissionGbp: 0, color: "#64748b", icon: "Building" };
       }
 
-      const { priceGbp, commGbp } = resolveDealCurrencies(d);
+      const { volumeGbp: priceGbp, productionGbp: commGbp } = getAdvisorDealMetrics(d, users, scopedAdvisorId);
 
       typeMap[rawType].count += 1;
       typeMap[rawType].volumeGbp += priceGbp;
@@ -432,7 +260,7 @@ export function AnalyticsView() {
       }))
       .filter((item) => item.count > 0)
       .sort((a, b) => b.count - a.count || b.volumeGbp - a.volumeGbp);
-  }, [filteredDeals]);
+  }, [filteredDeals, users, scopedAdvisorId]);
 
   // 3. EN ÇOK ALICININ ULAŞTIĞI KANAL (LEAD CHANNEL - İŞLEM KAPAMA VERİSİ)
   const leadChannelStats = useMemo(() => {
@@ -465,7 +293,7 @@ export function AnalyticsView() {
         channelMap[channel] = { count: 0, volumeGbp: 0, commissionGbp: 0, color: "#64748b" };
       }
 
-      const { priceGbp, commGbp } = resolveDealCurrencies(d);
+      const { volumeGbp: priceGbp, productionGbp: commGbp } = getAdvisorDealMetrics(d, users, scopedAdvisorId);
 
       channelMap[channel].count += 1;
       channelMap[channel].volumeGbp += priceGbp;
@@ -487,32 +315,17 @@ export function AnalyticsView() {
       }))
       .filter((item) => item.count > 0)
       .sort((a, b) => b.count - a.count || b.commissionGbp - a.commissionGbp);
-  }, [filteredDeals]);
+  }, [filteredDeals, users, scopedAdvisorId]);
 
   // 4. EN ÇOK İŞLEM KAPATAN DANIŞMANLAR & PODYUM LİDERLİK TABLOSU
   const advisorRankings = useMemo(() => {
-    const realUsers = users.filter((u) => u.active && !isOfficeSystemAccount(u));
+    const realUsers = users.filter((u) => !isOfficeSystemAccount(u));
 
     return realUsers
       .map((user) => {
-        const uNameNorm = user.name.trim().toLowerCase();
-
-        const userDeals = periodAllClosedDeals.filter((d) => {
-          if (d.createdById && d.createdById === user.id) return true;
-          if (d.partnerAdvisorId && d.partnerAdvisorId === user.id) return true;
-          if (d.createdByName && d.createdByName.trim().toLowerCase() === uNameNorm) return true;
-          if (d.partnerAdvisorName && d.partnerAdvisorName.trim().toLowerCase() === uNameNorm) return true;
-
-          // Eğer işlem ofis sistemi ('usr-ofis' vb.) adına açılmışsa veya ID eşleşmiyorsa ana brokera (usr-volkan) bağla
-          const isOfficeCreated =
-            !d.createdById ||
-            d.createdById === "usr-ofis" ||
-            (d.createdByName && d.createdByName.toLowerCase().includes("ofis"));
-          if (isOfficeCreated && user.id === "usr-volkan") {
-            return true;
-          }
-
-          return false;
+        const userDeals = periodAllClosedDeals.filter((deal) => {
+          const { primary, secondary } = getDealAdvisors(deal, users);
+          return primary?.id === user.id || secondary?.id === user.id;
         });
 
         let totalVolumeGbp = 0;
@@ -526,66 +339,14 @@ export function AnalyticsView() {
         const channelCount: Record<string, number> = {};
 
         userDeals.forEach((d) => {
-          const isPrimary =
-            d.createdById === user.id ||
-            (d.createdByName && d.createdByName.trim().toLowerCase() === uNameNorm) ||
-            (d.createdById === "usr-ofis" && user.id === "usr-volkan");
-          const { priceGbp, commGbp, commCurr } = resolveDealCurrencies(d);
-
-          // İç paylaşımlı işlemlerde üretilen komisyon ve satış hacmi her iki danışmandan mükerrer toplanmaz;
-          // İşlem iki danışmanın ortak çalışması olduğu için istatistikte eşit (%50 / %50) bölünür
-          const isInternalShared = d.sharingType === "internal";
-          const shareFactor = isInternalShared ? 0.5 : 1.0;
-
-          totalVolumeGbp += Math.round(priceGbp * shareFactor);
-          totalCommissionGbp += (commGbp * shareFactor);
+          const metrics = getAdvisorDealMetrics(d, users, user.id);
+          totalVolumeGbp += metrics.volumeGbp;
+          totalCommissionGbp += metrics.productionGbp;
+          advisorEarningsGbp += metrics.advisorGbp;
+          officeContributionGbp += metrics.officeGbp;
 
           if (d.dealType === "rent") rentCount++;
           else saleCount++;
-
-          const isVolkan = isVolkanUser(user);
-
-          // Prim hak ediş hesaplaması
-          if (isPrimary) {
-            if (isVolkan) {
-              const partRate = d.sharingType === "external" ? 50 : d.sharingType === "internal" ? 25 : 0;
-              const advRate = 100 - partRate;
-              const partGbp = Math.round((commGbp * partRate) / 100);
-              advisorEarningsGbp += commGbp - partGbp;
-              officeContributionGbp += 0;
-            } else {
-              const advRate = d.advisorShareRate ?? 60;
-              const offRate = d.officeShareRate ?? 40;
-              const advEarn =
-                d.advisorShareAmount !== undefined
-                  ? convertToGbp(d.advisorShareAmount, commCurr)
-                  : Math.round((commGbp * advRate) / 100);
-              advisorEarningsGbp += advEarn;
-
-              if (isInternalShared) {
-                // GD1'in ürettiği komisyon payı (50%) - hak edişi = ofise kalan katkı
-                const gd1Produced = commGbp * 0.5;
-                officeContributionGbp += Math.max(0, Math.round(gd1Produced - advEarn));
-              } else {
-                officeContributionGbp +=
-                  d.officeShareAmount !== undefined
-                    ? convertToGbp(d.officeShareAmount, commCurr)
-                    : Math.round((commGbp * offRate) / 100);
-              }
-            }
-          } else {
-            // Şirket içi ortak danışman ise partner payı (GD2)
-            const partRate = d.partnerShareRate ?? 25;
-            const partEarn =
-              d.partnerShareAmount !== undefined
-                ? convertToGbp(d.partnerShareAmount, commCurr)
-                : Math.round((commGbp * partRate) / 100);
-            advisorEarningsGbp += partEarn;
-
-            // GD2'nin ürettiği komisyon payı (50%) - partner hak edişi = ofise kalan katkı
-            const gd2Produced = commGbp * 0.5;
-            officeContributionGbp += Math.max(0, Math.round(gd2Produced - partEarn));
-          }
 
           const pType = d.propertyType || "Daire";
           propertyTypeCount[pType] = (propertyTypeCount[pType] || 0) + 1;
@@ -615,6 +376,7 @@ export function AnalyticsView() {
         return {
           id: user.id,
           name: user.name,
+          active: user.active,
           username: user.username,
           title: userTitle,
           role: user.role,
@@ -627,15 +389,16 @@ export function AnalyticsView() {
           totalDeals: userDeals.length,
           saleCount,
           rentCount,
-          volumeGbp: totalVolumeGbp,
-          commissionGbp: totalCommissionGbp,
-          advisorEarningsGbp,
-          officeContributionGbp,
+          volumeGbp: roundMoney(totalVolumeGbp),
+          commissionGbp: roundMoney(totalCommissionGbp),
+          advisorEarningsGbp: roundMoney(advisorEarningsGbp),
+          officeContributionGbp: roundMoney(officeContributionGbp),
           topType,
           topChannel,
           activeListingsCount,
         };
       })
+      .filter((advisor) => advisor.active || advisor.totalDeals > 0)
       .sort((a, b) => b.commissionGbp - a.commissionGbp || b.totalDeals - a.totalDeals || b.volumeGbp - a.volumeGbp);
   }, [users, periodAllClosedDeals, properties]);
 
@@ -679,7 +442,7 @@ export function AnalyticsView() {
     let internalSharingCount = 0; // İç Paylaşım
 
     filteredDeals.forEach((d) => {
-      const { priceGbp: vol } = resolveDealCurrencies(d);
+      const { volumeGbp: vol } = getAdvisorDealMetrics(d, users, scopedAdvisorId);
       if (d.dealType === "rent") {
         rentsCount++;
         rentsVolumeGbp += vol;
@@ -710,7 +473,7 @@ export function AnalyticsView() {
       externalPercent: Math.round((externalSharingCount / total) * 100),
       internalPercent: Math.round((internalSharingCount / total) * 100),
     };
-  }, [filteredDeals]);
+  }, [filteredDeals, users, scopedAdvisorId]);
 
   // KKTC Bölgesel Dağılım
   const regionDistribution = useMemo(() => {
@@ -728,56 +491,14 @@ export function AnalyticsView() {
     }));
   }, [properties]);
 
-  // Genel KPI Toplamları (Doğrudan filtrelenmiş anlaşmalardan kesin tutarlılıkla hesaplanır)
-  const totalVolumeSum = useMemo(() => {
-    return filteredDeals.reduce(
-      (sum, d) => sum + resolveDealCurrencies(d).priceGbp,
-      0
-    );
-  }, [filteredDeals]);
-
-  const totalCommissionSum = useMemo(() => {
-    return filteredDeals.reduce(
-      (sum, d) => sum + resolveDealCurrencies(d).commGbp,
-      0
-    );
-  }, [filteredDeals]);
-
-  const totalAdvisorShareSum = useMemo(() => {
-    return filteredDeals.reduce((sum, d) => {
-      const { commGbp, commCurr } = resolveDealCurrencies(d);
-      const isVolkan = isVolkanDeal(d);
-      if (isVolkan) {
-        const partRate = d.sharingType === "external" ? 50 : d.sharingType === "internal" ? 25 : 0;
-        const advRate = 100 - partRate;
-        return sum + Math.round((commGbp * advRate) / 100);
-      }
-      if (!isBroker) {
-        if (d.partnerAdvisorId === currentUser.id) {
-          return sum + (d.partnerShareAmount !== undefined ? convertToGbp(d.partnerShareAmount, commCurr) : Math.round(commGbp * 0.25));
-        }
-        return sum + (d.advisorShareAmount !== undefined ? convertToGbp(d.advisorShareAmount, commCurr) : Math.round((commGbp * (d.advisorShareRate ?? 60)) / 100));
-      }
-      const rate = d.advisorShareRate ?? 60;
-      return sum + Math.round((commGbp * rate) / 100);
-    }, 0);
-  }, [filteredDeals, isBroker, currentUser]);
-
-  const totalOfficeShareSum = useMemo(() => {
-    if (!isBroker) return 0;
-    return filteredDeals.reduce((sum, d) => {
-      if (isVolkanDeal(d)) return sum + 0;
-      const { commGbp, commCurr } = resolveDealCurrencies(d);
-      if (d.officeShareAmount !== undefined) {
-        return sum + convertToGbp(d.officeShareAmount, commCurr);
-      }
-      const advShare = Math.round((commGbp * (d.advisorShareRate ?? 60)) / 100);
-      const partShare = d.sharingType === "internal"
-        ? (d.partnerShareAmount !== undefined ? convertToGbp(d.partnerShareAmount, commCurr) : Math.round(commGbp * 0.25))
-        : 0;
-      return sum + Math.max(0, commGbp - advShare - partShare);
-    }, 0);
-  }, [filteredDeals, isBroker]);
+  const { totalVolumeSum, totalCommissionSum, totalAdvisorShareSum, totalOfficeShareSum } = filteredDeals.reduce((totals, deal) => {
+    const metrics = getAdvisorDealMetrics(deal, users, scopedAdvisorId);
+    totals.totalVolumeSum += metrics.volumeGbp;
+    totals.totalCommissionSum += metrics.productionGbp;
+    totals.totalAdvisorShareSum += metrics.advisorGbp;
+    totals.totalOfficeShareSum += metrics.officeGbp;
+    return totals;
+  }, { totalVolumeSum: 0, totalCommissionSum: 0, totalAdvisorShareSum: 0, totalOfficeShareSum: 0 });
 
   if (!isMounted) {
     return (
@@ -1539,7 +1260,7 @@ export function AnalyticsView() {
                     } gap-2 text-xs font-mono bg-white p-2.5 border border-slate-200`}
                   >
                     <div>
-                      <div className="text-[10px] text-slate-400 uppercase">Toplam Satış Hacmi</div>
+                      <div className="text-[10px] text-slate-400 uppercase">Toplam İşlem Hacmi</div>
                       <div className="text-sm font-bold text-[#1d2566] mt-0.5">
                         {canSeeNumbers ? (
                           `£${adv.volumeGbp.toLocaleString("tr-TR")}`
@@ -1602,7 +1323,7 @@ export function AnalyticsView() {
                 <th className="py-2.5 px-3 text-center">Sıra</th>
                 <th className="py-2.5 px-3">Danışman</th>
                 <th className="py-2.5 px-3 text-right">Kapanan İşlem</th>
-                <th className="py-2.5 px-3 text-right">Toplam Satış Hacmi</th>
+                <th className="py-2.5 px-3 text-right">Toplam İşlem Hacmi</th>
                 <th className="py-2.5 px-3 text-right">Üretilen Komisyon</th>
                 <th className="py-2.5 px-3 text-right">Danışman Hak Edişi</th>
                 {isBroker && <th className="py-2.5 px-3 text-right">Ofis Kasası Payı</th>}

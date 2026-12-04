@@ -47,6 +47,7 @@ import {
   getCustomers,
   getProperties,
   getDeals,
+  getDealArchives,
   getRentals,
   getMandates,
   getFollowUps,
@@ -95,6 +96,8 @@ interface StoreContextType {
   sharedProperties: Property[];
   followUps: FollowUp[];
   deals: Deal[];
+  dealsReadStatus: "loading" | "ready" | "error";
+  refreshDeals: () => void;
   myDeals: Deal[];
   rentals: RentalContract[];
   myRentals: RentalContract[];
@@ -459,6 +462,13 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
   );
 
   const hasCloudDeals = useRef(false);
+  const loadedDealArchives = useRef(false);
+  const [dealsReadStatus, setDealsReadStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [dealsRefresh, setDealsRefresh] = useState(0);
+  const refreshDeals = () => {
+    setDealsReadStatus("loading");
+    setDealsRefresh((request) => request + 1);
+  };
   const confirmedDealWrites = useRef(new Set<string>());
   const [deals, setDeals] = useState<Deal[]>(() => {
     const raw = loadFromStorage(DEALS_STORAGE_KEY, initialDeals);
@@ -690,12 +700,11 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     Promise.allSettled([
       getCustomers(),
       getProperties(),
-      getDeals(),
       getRentals(),
       getMandates(),
       getFollowUps(),
     ])
-      .then(([custRes, propRes, dealsRes, rentRes, mandRes, followRes]) => {
+      .then(([custRes, propRes, rentRes, mandRes, followRes]) => {
         if (!isMounted) return;
         const deletedMandateIds = getDeletedIds(DELETED_MANDATES_KEY);
         const deletedRentalIds = getDeletedIds(DELETED_RENTALS_KEY);
@@ -815,23 +824,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
               } catch {}
             }
             return merged;
-          });
-        }
-
-        if (dealsRes.status === "fulfilled" && Array.isArray(dealsRes.value)) {
-          hasCloudDeals.current = true;
-          const cloudDeals = dealsRes.value
-            .filter((deal) => !getDeletedIds(DELETED_DEALS_KEY).has(deal.id))
-            .map(normalizeVolkanDeal);
-          setDeals((previous) => {
-            const local = new Map(previous.map((deal) => [deal.id, deal]));
-            const merged = cloudDeals.map((deal) => {
-              const existing = local.get(deal.id);
-              if (existing && (existing.financeRevision ?? 0) > (deal.financeRevision ?? 0)) return existing;
-              return deal;
-            });
-            const cloudIds = new Set(merged.map((deal) => deal.id));
-            return merged.concat(previous.filter((deal) => confirmedDealWrites.current.has(deal.id) && !cloudIds.has(deal.id)));
           });
         }
 
@@ -1031,6 +1023,53 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       cleanup();
     };
   }, []);
+
+  useEffect(() => {
+    let current = true;
+    getDeals().then((rows) => {
+      if (!current) return;
+      if (!rows) {
+        setDealsReadStatus("error");
+        return;
+      }
+      hasCloudDeals.current = true;
+      const deleted = getDeletedIds(DELETED_DEALS_KEY);
+      const cloudDeals = rows.filter((deal) => !deleted.has(deal.id)).map(normalizeVolkanDeal);
+      setDeals((previous) => {
+        const local = new Map(previous.map((deal) => [deal.id, deal]));
+        const merged = cloudDeals.map((deal) => {
+          const existing = local.get(deal.id);
+          if (existing && confirmedDealWrites.current.has(deal.id) &&
+              (existing.financeRevision ?? 0) > (deal.financeRevision ?? 0)) return existing;
+          return {
+            ...deal,
+            archiveDocumentUrl: deal.archiveDocumentUrl ??
+              (existing?.archiveDocumentName === deal.archiveDocumentName ? existing?.archiveDocumentUrl : undefined),
+          };
+        });
+        const cloudIds = new Set(merged.map((deal) => deal.id));
+        return merged.concat(previous.filter((deal) => confirmedDealWrites.current.has(deal.id) && !cloudIds.has(deal.id)));
+      });
+      setDealsReadStatus("ready");
+    });
+    return () => { current = false; };
+  }, [dealsRefresh]);
+
+  useEffect(() => {
+    if (dealsReadStatus !== "ready" || loadedDealArchives.current) return;
+    let current = true;
+    void getDealArchives().then((archives) => {
+      if (!current) return;
+      loadedDealArchives.current = true;
+      if (archives.length === 0) return;
+      const byId = new Map(archives.map((archive) => [archive.id, archive.archiveDocumentUrl]));
+      setDeals((previous) => previous.map((deal) => {
+        const url = byId.get(deal.id);
+        return url && !deal.archiveDocumentUrl ? { ...deal, archiveDocumentUrl: url } : deal;
+      }));
+    });
+    return () => { current = false; };
+  }, [dealsReadStatus]);
 
   const markNotificationAsRead = (id: string) => {
 
@@ -3966,6 +4005,8 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
         sharedProperties,
         followUps: visibleFollowUps,
         deals: visibleDeals,
+        dealsReadStatus,
+        refreshDeals,
         myDeals: visibleDeals,
         rentals: visibleRentals,
         myRentals,

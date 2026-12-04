@@ -269,14 +269,31 @@ const SUPABASE_DEAL_COLUMNS = new Set([
 
 export async function getDeals(): Promise<Deal[] | null> {
   try {
-    const { data, error } = await supabase.from("deals").select("*");
+    const fields = [...SUPABASE_DEAL_COLUMNS].filter((column) => column !== "archiveDocumentUrl");
+    const signal = AbortSignal.timeout(15000);
+    let { data, error } = await supabase.from("deals").select(fields.join(",")).abortSignal(signal);
+    if (error?.code === "42703" || error?.code === "PGRST204") {
+      ({ data, error } = await supabase.from("deals").select("*").abortSignal(signal));
+    }
 
     if (error || !data) {
       return null;
     }
-    return data.map(decodeDeal);
+    return (data as unknown as (Deal & Record<string, unknown>)[]).map(decodeDeal);
   } catch {
     return null;
+  }
+}
+
+export async function getDealArchives(): Promise<Array<{ id: string; archiveDocumentUrl: string }>> {
+  try {
+    const { data, error } = await supabase.from("deals")
+      .select("id,archiveDocumentUrl")
+      .not("archiveDocumentUrl", "is", null)
+      .abortSignal(AbortSignal.timeout(30000));
+    return error || !data ? [] : data;
+  } catch {
+    return [];
   }
 }
 

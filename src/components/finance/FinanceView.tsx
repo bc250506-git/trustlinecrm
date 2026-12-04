@@ -12,6 +12,7 @@ import { DealReportModal } from "@/components/modals/DealReportModal";
 import { BoxedDateNavigator } from "@/components/common/BoxedDateNavigator";
 import { PhoneInput } from "@/components/common/PhoneInput";
 import { DateInput } from "@/components/common/DateInput";
+import { getDealForEdit } from "@/lib/supabase/db";
 import { financeDate, roundMoney, getAdvisorDealMetrics, getDealAdvisors, getDealDate, isDealInPeriod } from "@/lib/financeMetrics";
 import { formatDateTR, resolveDealCurrencies, formatWithGbpConversion } from "@/lib/formatters";
 import { KKTC_DISTRICTS, getRegionsByDistrict } from "@/lib/kktcLocations";
@@ -68,6 +69,8 @@ const MONTH_OPTIONS = [
 export function FinanceView() {
   const {
     deals,
+    dealsReadStatus,
+    refreshDeals,
     isBroker,
     updateDeal,
     deleteDeal,
@@ -672,6 +675,19 @@ export function FinanceView() {
     if (saved) setEditingDeal(null);
   };
 
+  if (dealsReadStatus !== "ready") {
+    return (
+      <section className="sharp-card p-6 text-sm text-slate-700" aria-live="polite">
+        {dealsReadStatus === "loading" ? "Finans kayıtları Supabase’den doğrulanıyor…" : (
+          <>
+            <p>Finans kayıtları Supabase’den alınamadı. Doğrulanmış toplam gösterilemiyor.</p>
+            <button type="button" className="sharp-btn-primary mt-3" onClick={refreshDeals}>Tekrar dene</button>
+          </>
+        )}
+      </section>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Üst Başlık & Sekme Geçişi */}
@@ -745,6 +761,10 @@ export function FinanceView() {
             </button>
           </div>
         </div>
+      </div>
+
+      <div className="flex justify-end">
+        <button type="button" className="sharp-input px-3 py-1 text-xs" onClick={refreshDeals}>Finans kayıtlarını yenile</button>
       </div>
 
       {financeTab === "analytics" ? (
@@ -1650,10 +1670,14 @@ export function FinanceView() {
                             </span>
                           )}
 
-                          {d.archiveDocumentUrl ? (
+                          {d.archiveDocumentUrl || d.archiveDocumentName ? (
                             <button
                               type="button"
-                              onClick={() => setViewingArchiveUrl(d.archiveDocumentUrl!)}
+                              onClick={async () => {
+                                const url = d.archiveDocumentUrl ?? (await getDealForEdit(d.id))?.deal.archiveDocumentUrl;
+                                if (url) setViewingArchiveUrl(url);
+                                else alert("Form fotoğrafı Supabase’den alınamadı.");
+                              }}
                               className="px-1.5 py-0.5 bg-[#00adb5]/10 hover:bg-[#00adb5]/20 text-[#008288] border border-[#00adb5]/30 transition cursor-pointer inline-flex items-center gap-1 text-[10px] font-bold font-mono shadow-2xs mt-0.5"
                               title="Yüklenen Kağıt Form Fotoğrafını / Taramasını İncele"
                             >

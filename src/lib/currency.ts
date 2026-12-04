@@ -1,5 +1,25 @@
 import { Currency } from "./types";
 
+export function normalizeCurrency(value: unknown): Currency | undefined {
+  if (typeof value !== "string") return undefined;
+  switch (value.trim().toUpperCase()) {
+    case "GBP":
+    case "STG":
+    case "£":
+      return "GBP";
+    case "TRY":
+    case "TL":
+    case "₺":
+      return "TRY";
+    case "USD":
+    case "$":
+      return "USD";
+    case "EUR":
+    case "€":
+      return "EUR";
+  }
+}
+
 export interface ExchangeRates {
   TRY: number;
   USD: number;

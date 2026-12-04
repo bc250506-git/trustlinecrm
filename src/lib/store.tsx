@@ -18,10 +18,6 @@ import {
   isOfficeSystemAccount,
   isVolkanUser,
   isVolkanDeal,
-  Trust360Contract,
-  Trust360Expense,
-  Trust360ChecklistItem,
-  createDefaultTrust360Checklist,
 } from "./types";
 import {
   initialUsers,
@@ -33,7 +29,6 @@ import {
   initialAutomationRules,
   initialNotifications,
   initialMandates,
-  initialTrust360Contracts,
 } from "./mockData";
 import {
   saveCustomer,
@@ -57,6 +52,10 @@ import {
   setupRealtimeSync,
   getUsersFromSupabase,
   saveUserCredentialsToSupabase,
+  saveUserNotificationRulesToSupabase,
+  updatePropertyPublication,
+  updateRentalActivity,
+  decodeDeal,
   seedAllDataToSupabase,
 } from "./supabase/db";
 import {
@@ -77,8 +76,6 @@ import {
   checkAndCreateDailySnapshot,
 } from "./backup/snapshotEngine";
 import { idbGet, idbSet } from "./indexedDbCache";
-import { getCurrentExchangeRates, updateLiveExchangeRates } from "./currency";
-import { convertToGbp } from "./formatters";
 
 interface StoreContextType {
   currentUser: User;
@@ -135,7 +132,7 @@ interface StoreContextType {
   permanentDeleteCustomer: (id: string) => boolean;
   toggleCustomerShare: (id: string) => void;
   addProperty: (property: Omit<Property, "id" | "createdAt" | "updatedAt">) => Property;
-  updateProperty: (id: string, updates: Partial<Property>) => boolean;
+  updateProperty: (id: string, updates: Partial<Property>) => Promise<boolean>;
   deleteProperty: (id: string) => boolean;
   cascadeDeleteProperty: (id: string) => boolean;
   restoreProperty: (id: string) => boolean;
@@ -149,7 +146,7 @@ interface StoreContextType {
   completeFollowUp: (id: string, outcome: string, feedback?: string) => void;
   updateDealStage: (id: string, newStage: "offer" | "won" | "lost", closingNotes?: string) => void;
   addDeal: (deal: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => void;
-  updateDeal: (id: string, updates: Partial<Deal>) => boolean;
+  updateDeal: (id: string, updates: Partial<Deal>) => Promise<boolean>;
   deleteDeal: (id: string) => boolean;
   addRentalContract: (contract: Omit<RentalContract, "id" | "createdAt" | "payments"> & { payments?: RentalMonthPayment[] }) => RentalContract;
   updateRentalContract: (id: string, updates: Partial<RentalContract>) => boolean;
@@ -157,11 +154,11 @@ interface StoreContextType {
   toggleRentalPayment: (rentalId: string, monthOrPeriodKey: number | string, isPaid: boolean, dueDate?: string) => void;
   toggleRentalDuesPayment: (rentalId: string, monthOrPeriodKey: number | string, isPaid: boolean, dueDate?: string) => void;
   uploadRentalReceipt: (rentalId: string, monthOrPeriodKey: number | string, fileName: string, dueDate?: string) => void;
-  renewRentalContract: (rentalId: string) => boolean;
-  relistRentalProperty: (rentalId: string) => boolean;
+  renewRentalContract: (rentalId: string) => Promise<boolean>;
+  relistRentalProperty: (rentalId: string) => Promise<boolean>;
   loseRentalProperty: (rentalId: string) => boolean;
-  reactivateProperty: (propertyId: string) => boolean;
-  deactivateProperty: (propertyId: string) => boolean;
+  reactivateProperty: (propertyId: string) => Promise<boolean>;
+  deactivateProperty: (propertyId: string) => Promise<boolean>;
   toggleRentalStamp: (rentalId: string) => void;
   // Permissions & Role
   canManageCustomer: (customer: Customer) => boolean;
@@ -173,17 +170,6 @@ interface StoreContextType {
   addMandateContract: (mandate: Omit<MandateContract, "id" | "createdAt">) => MandateContract;
   updateMandateContract: (id: string, updates: Partial<MandateContract>) => boolean;
   deleteMandateContract: (id: string) => boolean;
-  // Trust 360 Kiralık Mülk Yönetimi
-  trust360Contracts: Trust360Contract[];
-  canManageTrust360: (contract?: Trust360Contract | null) => boolean;
-  addTrust360Contract: (data: Omit<Trust360Contract, "id" | "createdAt" | "expenses" | "checklist">) => Trust360Contract;
-  updateTrust360Contract: (id: string, updates: Partial<Trust360Contract>) => boolean;
-  deleteTrust360Contract: (id: string) => boolean;
-  addTrust360Expense: (contractId: string, expense: Omit<Trust360Expense, "id" | "createdAt">) => boolean;
-  updateTrust360Expense: (contractId: string, expenseId: string, updates: Partial<Trust360Expense>) => boolean;
-  deleteTrust360Expense: (contractId: string, expenseId: string) => boolean;
-  updateTrust360Checklist: (contractId: string, checklist: Trust360ChecklistItem[]) => boolean;
-  toggleTrust360FeeStatus: (contractId: string) => boolean;
   isBroker: boolean;
   // Auth & Settings (Kriptografik ve Bulut Senkronizasyonlu)
   isAuthenticated: boolean;
@@ -231,17 +217,51 @@ const CUSTOMERS_STORAGE_KEY = "trustline_crm_customers_kktc_v1";
 const DEALS_STORAGE_KEY = "trustline_crm_deals_kktc_v1";
 const RENTALS_STORAGE_KEY = "trustline_crm_rentals_kktc_v1";
 const MANDATES_STORAGE_KEY = "trustline_crm_mandates_kktc_v1";
-const TRUST360_STORAGE_KEY = "trustline_crm_trust360_kktc_v1";
 const FOLLOWUPS_STORAGE_KEY = "trustline_crm_followups_kktc_v1";
 const CURRENT_USER_STORAGE_KEY = "trustline_crm_current_user_kktc_v1";
 const AUTH_STORAGE_KEY = "trustline_crm_auth_v3";
 const DELETED_DEALS_KEY = "trustline_crm_deleted_deals_v1";
 const DELETED_MANDATES_KEY = "trustline_crm_deleted_mandates_v1";
 const DELETED_RENTALS_KEY = "trustline_crm_deleted_rentals_v1";
-const DELETED_TRUST360_KEY = "trustline_crm_deleted_trust360_v1";
 const DELETED_PROPERTIES_KEY = "trustline_crm_deleted_properties_v1";
 const DELETED_CUSTOMERS_KEY = "trustline_crm_deleted_customers_v1";
 const AUTOMATION_RULES_STORAGE_KEY = "trustline_crm_automation_rules_v1";
+
+function getUserRulesKey(userId?: string): string {
+  return userId ? `trustline_crm_automation_rules_${userId}` : AUTOMATION_RULES_STORAGE_KEY;
+}
+
+function mergeAutomationRules(
+  savedRules: Partial<AutomationRule>[] | Record<string, boolean> | null | undefined
+): AutomationRule[] {
+  if (!savedRules) return initialAutomationRules;
+
+  if (Array.isArray(savedRules)) {
+    const savedMap = new Map(savedRules.map((r) => [r.id, r]));
+    return initialAutomationRules.map((initRule) => {
+      const userRule = savedMap.get(initRule.id);
+      if (userRule && userRule.enabled !== undefined) {
+        return {
+          ...initRule,
+          enabled: Boolean(userRule.enabled),
+          lastTriggeredAt: userRule.lastTriggeredAt || initRule.lastTriggeredAt,
+        };
+      }
+      return initRule;
+    });
+  } else if (typeof savedRules === "object") {
+    return initialAutomationRules.map((initRule) => {
+      if ((savedRules as Record<string, boolean>)[initRule.id] !== undefined) {
+        return {
+          ...initRule,
+          enabled: Boolean((savedRules as Record<string, boolean>)[initRule.id]),
+        };
+      }
+      return initRule;
+    });
+  }
+  return initialAutomationRules;
+}
 
 function getDeletedIds(key: string): Set<string> {
   if (typeof window !== "undefined") {
@@ -318,7 +338,7 @@ export function normalizeVolkanDeal(d: Deal): Deal {
   }
   const defaultCommRate = d.dealType === "rent" ? 1.0 : 0.05;
   const comm =
-    d.commissionExpected || (d.agreedPrice ? d.agreedPrice * defaultCommRate : 0);
+    d.commissionExpected ?? (d.agreedPrice ? d.agreedPrice * defaultCommRate : 0);
   const partAmount = Math.round((comm * partRate) / 100);
   const advAmount = comm - partAmount;
 
@@ -459,31 +479,52 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     return raw.filter((m) => !deleted.has(m.id));
   });
 
-  const [trust360Contracts, setTrust360Contracts] = useState<Trust360Contract[]>(() => {
-    const raw = loadFromStorage(TRUST360_STORAGE_KEY, initialTrust360Contracts);
-    const deleted = getDeletedIds(DELETED_TRUST360_KEY);
-    return raw.filter((c) => !deleted.has(c.id));
-  });
-
   const [notifications, setNotifications] = useState<WorkflowNotification[]>(initialNotifications);
-  const [automationRules, setAutomationRules] = useState<AutomationRule[]>(() => {
-    const saved = loadFromStorage<AutomationRule>(AUTOMATION_RULES_STORAGE_KEY, []);
-    if (saved && Array.isArray(saved) && saved.length > 0) {
-      const savedMap = new Map(saved.map((r) => [r.id, r]));
-      return initialAutomationRules.map((initRule) => {
-        const userRule = savedMap.get(initRule.id);
-        if (userRule) {
-          return {
-            ...initRule,
-            enabled: Boolean(userRule.enabled),
-            lastTriggeredAt: userRule.lastTriggeredAt || initRule.lastTriggeredAt,
-          };
-        }
-        return initRule;
-      });
+
+  const [automationRules, setAutomationRules] = useState(initialAutomationRules);
+  const localRuleEdits = useRef(new Map<string, AutomationRule[]>());
+  const ruleWrites = useRef(new Map<string, Promise<void>>());
+
+  function persistAutomationRules(userId: string, rules: AutomationRule[]) {
+    const key = getUserRulesKey(userId);
+    const pendingKey = key + "_pending";
+    try {
+      localStorage.setItem(key, JSON.stringify(rules));
+      localStorage.setItem(pendingKey, "true");
+    } catch {}
+    const ruleMap = Object.fromEntries(rules.map((rule) => [rule.id, rule.enabled]));
+    const write = (ruleWrites.current.get(userId) ?? Promise.resolve()).then(async () => {
+      const saved = await saveUserNotificationRulesToSupabase(userId, ruleMap);
+      if (ruleWrites.current.get(userId) !== write) return;
+      ruleWrites.current.delete(userId);
+      if (saved) {
+        try {
+          localStorage.removeItem(pendingKey);
+        } catch {}
+      } else {
+        alert("Bildirim ayarları bu cihazda saklandı. Supabase kaydı başarısız oldu ve oturum yeniden açıldığında tekrar denenecek.");
+      }
+    });
+    ruleWrites.current.set(userId, write);
+  }
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const userId = currentUser.id;
+    const edited = localRuleEdits.current.get(userId);
+    const key = getUserRulesKey(userId);
+    const cached = loadFromStorage<AutomationRule>(key, []);
+    if (edited || (cached.length && localStorage.getItem(key + "_pending"))) {
+      const rules = edited ?? mergeAutomationRules(cached);
+      localRuleEdits.current.set(userId, rules);
+      setAutomationRules(rules);
+      if (localStorage.getItem(key + "_pending") && !ruleWrites.current.has(userId)) {
+        persistAutomationRules(userId, rules);
+      }
+      return;
     }
-    return initialAutomationRules;
-  });
+    setAutomationRules(mergeAutomationRules(currentUser.permissions?.notificationRules ?? cached));
+  }, [isAuthenticated, currentUser.id, currentUser.permissions?.notificationRules]);
 
   // Sayfa açılır açılmaz IndexedDB'den fotoğraflı güncel portföyleri hemen (0ms) yükle
   useEffect(() => {
@@ -596,31 +637,10 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
   useEffect(() => {
     if (typeof window !== "undefined") {
       try {
-        localStorage.setItem(TRUST360_STORAGE_KEY, JSON.stringify(trust360Contracts));
-      } catch (e) {}
-    }
-  }, [trust360Contracts]);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      try {
         localStorage.setItem(FOLLOWUPS_STORAGE_KEY, JSON.stringify(followUps));
       } catch (e) {}
     }
   }, [followUps]);
-
-  // SSR Hydration Güvenliği: İstemcide sözleşme geçerlilik durumlarını doğrula (Next.js prerender koruması)
-  useEffect(() => {
-    const todayStr = new Date().toISOString().split("T")[0];
-    setRentals((prev) =>
-      prev.map((r) => {
-        if (r.active === false && (!r.contractEnd || r.contractEnd >= todayStr)) {
-          return { ...r, active: true };
-        }
-        return r;
-      })
-    );
-  }, []);
 
   // Supabase Realtime Canlı Senkronizasyon (Faz 5) ve Kullanıcı Kimlikleri
   useEffect(() => {
@@ -656,6 +676,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
           try {
             localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(merged));
           } catch {}
+
           return merged;
         });
       })
@@ -820,9 +841,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
                   priceCurrency: cd.priceCurrency || ld.priceCurrency || "GBP",
                   commissionCurrency: cd.commissionCurrency || ld.commissionCurrency || "GBP",
                   currency: cd.commissionCurrency || cd.currency || ld.currency || "GBP",
-                  exchangeRate: cd.exchangeRate ?? ld.exchangeRate,
-                  commissionGbpLocked: cd.commissionGbpLocked ?? ld.commissionGbpLocked,
-                  priceGbpLocked: cd.priceGbpLocked ?? ld.priceGbpLocked,
                 });
               }
             }
@@ -856,16 +874,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
           removeDeletedId(DELETED_RENTALS_KEY, "rnt-1793003702642");
           removeDeletedId(DELETED_RENTALS_KEY, "rnt-1794231745001");
           const deletedRentalIds = getDeletedIds(DELETED_RENTALS_KEY);
-          const todayStr = new Date().toISOString().split("T")[0];
-
-          const cloudRentals = rentRes.value
-            .filter((r) => !deletedRentalIds.has(r.id))
-            .map((r) => {
-              if (r.active === false && (!r.contractEnd || r.contractEnd >= todayStr)) {
-                return { ...r, active: true };
-              }
-              return r;
-            });
+          const cloudRentals = rentRes.value.filter((r) => !deletedRentalIds.has(r.id));
 
           setRentals((prev) => {
             const cloudMap = new Map(cloudRentals.map((r) => [r.id, r]));
@@ -961,7 +970,8 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
           setProperties((prev) => {
             const exists = prev.some((p) => p.id === newRecord.id);
             return exists
-              ? prev.map((p) => (p.id === newRecord.id ? { ...p, ...newRecord } : p))
+              ? prev.map((p) => p.id === newRecord.id && (!p.updatedAt || !newRecord.updatedAt || Date.parse(newRecord.updatedAt) >= Date.parse(p.updatedAt))
+                  ? { ...p, ...newRecord } : p)
               : [newRecord, ...prev];
           });
         } else if (table === "deals" && newRecord) {
@@ -970,62 +980,15 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
             deleteDealFromDb(newRecord.id).catch(() => {});
             return;
           }
-          const normalizedRecord = normalizeVolkanDeal(newRecord);
-
-          // notes içindeki [HISTORICAL:...] veya [DEAL_META:...] metadata etiketini çözümle
-          let isHist = Boolean(newRecord.isHistorical || newRecord.is_historical);
-          let repDate = newRecord.reportDate || newRecord.report_date;
-          let archName = newRecord.archiveDocumentName || newRecord.archive_document_name;
-          let archUrl = newRecord.archiveDocumentUrl || newRecord.archive_document_url;
-          let priceCurr = newRecord.priceCurrency || newRecord.price_currency;
-          let commCurr = newRecord.commissionCurrency || newRecord.commission_currency;
-          let exchangeRate = newRecord.exchangeRate || newRecord.exchange_rate;
-          let commGbpLocked = newRecord.commissionGbpLocked || newRecord.commission_gbp_locked;
-          let priceGbpLocked = newRecord.priceGbpLocked || newRecord.price_gbp_locked;
-          let cleanNotes = newRecord.notes;
-
-          if (newRecord.notes && typeof newRecord.notes === "string" && (newRecord.notes.startsWith("[HISTORICAL:") || newRecord.notes.startsWith("[DEAL_META:"))) {
-            const startTag = newRecord.notes.startsWith("[HISTORICAL:") ? "[HISTORICAL:" : "[DEAL_META:";
-            const endIdx = newRecord.notes.indexOf("]");
-            if (endIdx !== -1) {
-              try {
-                const metaStr = newRecord.notes.substring(startTag.length, endIdx);
-                const meta = JSON.parse(metaStr);
-                isHist = meta.isHistorical ?? isHist;
-                repDate = meta.reportDate || repDate;
-                archName = meta.archiveDocumentName || archName;
-                archUrl = meta.archiveDocumentUrl || archUrl;
-                priceCurr = meta.priceCurrency || priceCurr;
-                commCurr = meta.commissionCurrency || commCurr;
-                exchangeRate = meta.exchangeRate ?? exchangeRate;
-                commGbpLocked = meta.commissionGbpLocked ?? commGbpLocked;
-                priceGbpLocked = meta.priceGbpLocked ?? priceGbpLocked;
-                cleanNotes = newRecord.notes.substring(endIdx + 1).replace(/^\n+/, "");
-              } catch {}
-            }
-          }
-
+          const normalizedRecord = normalizeVolkanDeal(decodeDeal(newRecord));
           setDeals((prev) => {
             const existing = prev.find((d) => d.id === normalizedRecord.id);
-            // DİKKAT: Yerel Base64 görselini ASLA buluttan gelen null ile ezme!
-            const finalArchUrl = existing?.archiveDocumentUrl || archUrl;
-            const finalArchName = existing?.archiveDocumentName || archName;
-
             const updatedRecord: Deal = {
               ...existing,
               ...normalizedRecord,
-              isHistorical: isHist,
-              reportDate: repDate,
-              archiveDocumentName: finalArchName,
-              archiveDocumentUrl: finalArchUrl,
-              priceCurrency: priceCurr || (normalizedRecord.currency === "TRY" ? "GBP" : normalizedRecord.currency) || "GBP",
-              commissionCurrency: commCurr || normalizedRecord.currency || "TRY",
-              exchangeRate: exchangeRate ? Number(exchangeRate) : existing?.exchangeRate,
-              commissionGbpLocked: commGbpLocked !== undefined && commGbpLocked !== null ? Number(commGbpLocked) : existing?.commissionGbpLocked,
-              priceGbpLocked: priceGbpLocked !== undefined && priceGbpLocked !== null ? Number(priceGbpLocked) : existing?.priceGbpLocked,
-              notes: cleanNotes,
+              archiveDocumentUrl: normalizedRecord.archiveDocumentUrl ?? existing?.archiveDocumentUrl,
+              archiveDocumentName: normalizedRecord.archiveDocumentName ?? existing?.archiveDocumentName,
             };
-
             const updatedList = existing
               ? prev.map((d) => (d.id === normalizedRecord.id ? updatedRecord : d))
               : [updatedRecord, ...prev];
@@ -1040,6 +1003,9 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
           if (deletedRentalIds.has(newRecord.id)) {
             deleteRentalFromDb(newRecord.id).catch(() => {});
             return;
+          }
+          if (newRecord.active === false) {
+            setNotifications((previous) => previous.filter((n) => n.type !== "contract_expiring" || n.targetId !== newRecord.id));
           }
           setRentals((prev) => {
             const exists = prev.some((r) => r.id === newRecord.id);
@@ -1098,107 +1064,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     };
   }, []);
 
-  // BİRBİRİYLE BAĞIL VERİ BÜTÜNLÜĞÜ OTOMATİK MUTABAKAT MOTORU (Relational Data Integrity Engine)
-  // 1. Kira takibinde aktif olan her KİRALIK portföy KESİNLİKLE 'RENTED' (Kiralandı) durumuna çekilir.
-  // 2. Kazanılmış (Won) durumdaki her işlemdeki portföy KESİNLİKLE 'SOLD' veya 'RENTED' durumuna çekilir.
-  // 3. SATILIK PORTFÖYLER KESİNLİKLE KİRA TAKİBİ VEYA SÖZLEŞME İLE 'RENTED' YAPILAMAZ!
-  useEffect(() => {
-    if (properties.length === 0) return;
-
-    const norm = (s?: string) =>
-      s ? s.trim().replace(/İ/g, "i").replace(/I/g, "ı").toLocaleLowerCase("tr-TR") : "";
-
-    let hasChanges = false;
-    const updatedProps = properties.map((p) => {
-      if (p.deletedAt) return p;
-
-      const pTitleNorm = norm(p.title);
-
-      // KURAL 1: SATILIK İLAN GÜVENLİK KORUMASI
-      // Satılık bir mülk ASLA 'RENTED' olamaz! Eğer yanlışlıkla RENTED yapılmışsa, derhal 'AVAILABLE' (Aktif) durumuna çekilir.
-      if (p.listingType === "sale" && p.status === "RENTED") {
-        hasChanges = true;
-        const restored: Property = {
-          ...p,
-          status: "AVAILABLE",
-          updatedAt: new Date().toISOString(),
-        };
-        saveProperty(restored).catch(() => {});
-        return restored;
-      }
-
-      // Aktif kira sözleşmesi var mı? (SADECE VE SADECE KİRALIK PORTFÖYLER İÇİN!)
-      // Satılık ilanlar kira sözleşmesiyle ASLA kiralandı yapılamaz.
-      const activeRental = p.listingType === "rent"
-        ? rentals.find((r) => {
-            if (r.active === false) return false;
-            if (r.propertyId && r.propertyId === p.id) return true;
-            if (!r.propertyId && r.propertyTitle && pTitleNorm) {
-              const rTitleNorm = norm(r.propertyTitle);
-              return rTitleNorm === pTitleNorm && rTitleNorm.length >= 6;
-            }
-            return false;
-          })
-        : undefined;
-
-      if (activeRental && p.status !== "RENTED") {
-        hasChanges = true;
-        const updated: Property = {
-          ...p,
-          status: "RENTED",
-          updatedAt: new Date().toISOString(),
-        };
-        saveProperty(updated).catch(() => {});
-        return updated;
-      }
-
-      // Kazanılmış (Won) işlem var mı? (İşlem tipi ile ilan tipi örtüşmelidir)
-      const wonDeal = deals.find((d) => {
-        if (d.stage !== "won") return false;
-        if (d.dealType === "rent" && p.listingType === "sale") return false;
-        if (d.dealType === "sale" && p.listingType === "rent") return false;
-        if (d.propertyId && d.propertyId === p.id) return true;
-        if (!d.propertyId && (d.propertyTitle || d.title) && pTitleNorm) {
-          const dTitleNorm = norm(d.propertyTitle || d.title);
-          return dTitleNorm === pTitleNorm && dTitleNorm.length >= 6;
-        }
-        return false;
-      });
-
-      if (wonDeal) {
-        const expectedStatus: PropertyStatus = wonDeal.dealType === "rent" ? "RENTED" : "SOLD";
-        if (p.status !== expectedStatus) {
-          hasChanges = true;
-          const updated: Property = {
-            ...p,
-            status: expectedStatus,
-            updatedAt: new Date().toISOString(),
-          };
-          saveProperty(updated).catch(() => {});
-          return updated;
-        }
-      }
-
-      // Eğer portföy daha önce bir işlem/kira ile pasife çekilmiş fakat artık bağlı aktif kira veya won işlem kalmamışsa aktife (AVAILABLE) geri al:
-      if (!activeRental && !wonDeal && (p.status === "RENTED" || p.status === "SOLD") && !p.deletedAt) {
-        hasChanges = true;
-        const updated: Property = {
-          ...p,
-          status: "AVAILABLE",
-          updatedAt: new Date().toISOString(),
-        };
-        saveProperty(updated).catch(() => {});
-        return updated;
-      }
-
-      return p;
-    });
-
-    if (hasChanges) {
-      setProperties(updatedProps);
-    }
-  }, [rentals, deals, properties]);
-
   const markNotificationAsRead = (id: string) => {
 
     setNotifications((prev) =>
@@ -1214,75 +1079,47 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     setNotifications((prev) => prev.filter((n) => n.id !== id));
   };
 
+  const updateAutomationRules = (rules: AutomationRule[]) => {
+    localRuleEdits.current.set(currentUser.id, rules);
+    setAutomationRules(rules);
+    persistAutomationRules(currentUser.id, rules);
+  };
+
   const toggleAutomationRule = (id: string) => {
-    setAutomationRules((prev) => {
-      const updated = prev.map((r) =>
-        r.id === id
-          ? {
-              ...r,
-              enabled: !r.enabled,
-              lastTriggeredAt: !r.enabled ? "Şimdi (Aktif Edildi)" : "Devre Dışı Bırakıldı",
-            }
-          : r
-      );
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(AUTOMATION_RULES_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-
-      const target = updated.find((r) => r.id === id);
-      if (target && !target.enabled) {
-        const ruleTypeMap: Record<string, string[]> = {
-          "rule-rent-reminder": ["rent_due"],
-          "rule-dues-reminder": ["dues_due"],
-          "rule-auto-match": ["match"],
-          "rule-lead-decay": ["lead_decay"],
-          "rule-mandate-renewal": ["mandate_expiry"],
-          "rule-contract-expiration": ["contract_expiry"],
-          "rule-customer-birthday": ["birthday"],
-          "rule-rent-receipt": ["rent_receipt"],
-          "rule-daily-agenda": ["agenda_today"],
-          "rule-overdue-agenda": ["agenda_overdue"],
-          "rule-deal-collection-due": ["collection_due"],
-          "rule-broker-pending-approval": ["broker_approval"],
-          "rule-internal-deal-notify": ["internal_deal"],
-          "rule-stale-property": ["stale_property"],
-          "rule-missing-mandate": ["missing_mandate"],
-          "rule-trust360-reminder": ["trust360_expiring"],
-        };
-        const typesToRemove = ruleTypeMap[id];
-        if (typesToRemove && typesToRemove.length > 0) {
-          setNotifications((prevNotifs) =>
-            prevNotifs.filter((n) => !typesToRemove.includes(n.type))
-          );
-        }
-      }
-
-      return updated;
-    });
+    const rules = localRuleEdits.current.get(currentUser.id) ?? automationRules;
+    const target = rules.find((rule) => rule.id === id);
+    if (!target) return;
+    updateAutomationRules(rules.map((rule) => rule.id === id
+      ? { ...rule, enabled: !rule.enabled, lastTriggeredAt: rule.enabled ? "Devre Dışı" : "Aktif" }
+      : rule));
+    if (target.enabled) {
+      const ruleTypeMap: Record<string, string[]> = {
+        "rule-rent-reminder": ["rent_due"],
+        "rule-dues-reminder": ["dues_due"],
+        "rule-auto-match": ["match"],
+        "rule-lead-decay": ["lead_decay"],
+        "rule-mandate-renewal": ["mandate_expiry"],
+        "rule-contract-expiration": ["contract_expiring"],
+        "rule-customer-birthday": ["birthday"],
+        "rule-rent-receipt": ["rent_receipt"],
+        "rule-daily-agenda": ["agenda_today"],
+        "rule-overdue-agenda": ["agenda_overdue"],
+        "rule-deal-collection-due": ["collection_due"],
+        "rule-broker-pending-approval": ["broker_approval"],
+        "rule-internal-deal-notify": ["internal_deal"],
+        "rule-stale-property": ["stale_property"],
+        "rule-missing-mandate": ["missing_mandate"],
+      };
+      const types = ruleTypeMap[id] ?? [];
+      setNotifications((previous) => previous.filter((notification) => !types.includes(notification.type)));
+    }
   };
 
-  const toggleAllAutomationRules = (enable: boolean) => {
-    setAutomationRules((prev) => {
-      const updated = prev.map((r) => ({
-        ...r,
-        enabled: enable,
-        lastTriggeredAt: enable ? "Şimdi (Aktif Edildi)" : "Devre Dışı Bırakıldı",
-      }));
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(AUTOMATION_RULES_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-      if (!enable) {
-        setNotifications([]);
-      }
-      return updated;
-    });
+  const toggleAllAutomationRules = (enabled: boolean) => {
+    updateAutomationRules(automationRules.map((rule) => ({ ...rule, enabled })));
+    if (!enabled) setNotifications([]);
   };
 
-  // Akıllı Otomasyon ve Tarama Motoru
   const triggerAutomationEngine = () => {
     const now = new Date();
     const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
@@ -1308,7 +1145,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     if (isRuleEnabled("rule-rent-reminder")) {
       rentals.forEach((r) => {
         if (!r.active) return;
-        const isAssigned =
+        const isAssigned = isBroker ||
           (r.assignedToId && (
             r.assignedToId === currentUser.id ||
             ((currentUser.id === "usr-volkan" || currentUser.id === "usr-ofis") && (r.assignedToId === "usr-volkan" || r.assignedToId === "usr-ofis"))
@@ -1474,47 +1311,10 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       });
     }
 
-    // 3.1 Trust 360 Mülk Yönetimi Sözleşme Yenileme Uyarısı (30 Gün Kala)
-    if (isRuleEnabled("rule-trust360-reminder")) {
-      trust360Contracts.forEach((c) => {
-        if (!c.active || !c.endDate) return;
-        const isAssigned = isBroker || c.assignedToId === currentUser.id;
-        if (!isAssigned) return;
-
-        const endDate = new Date(c.endDate);
-        const diffDays = Math.ceil((endDate.getTime() - now.getTime()) / (1000 * 3600 * 24));
-        if (diffDays <= 30) {
-          const notifId = `notif-t360-${c.id}`;
-          const alreadyExists = notifications.some(
-            (n) => n.id.startsWith(notifId) || (n.targetId === c.id && n.type === "trust360_expiring")
-          );
-          if (!alreadyExists) {
-            newNotifications.push({
-              id: `${notifId}-${Date.now()}`,
-              type: "trust360_expiring",
-              title: `🔄 Trust 360 Yönetim Sözleşmesi Yenileme (30 Gün): ${c.propertyTitle}`,
-              message: `Mülk sahibi ${c.ownerName} ile yapılan Trust 360 sözleşmesinin bitişine ${
-                diffDays <= 0 ? "SÜRESİ DOLDU!" : `yalnızca ${diffDays} gün kaldı!`
-              } Yıllık hizmet bedeli (${c.annualFee} ${c.currency}) yenileme görüşmesini başlatın.`,
-              targetTab: "trust360",
-              targetId: c.id,
-              whatsappPhone: c.ownerWhatsapp || c.ownerPhone,
-              whatsappDraft: `Merhaba ${c.ownerName}, ${c.propertyTitle} mülkünüz için 1 yıllık Trust 360 profesyonel mülk yönetimi sözleşmeniz ${
-                diffDays <= 0 ? "süresi dolmuştur" : `${diffDays} gün sonra tamamlanacaktır`
-              }. Yönetim ve operasyonel takibin kesintisiz devamı için yeni dönem sözleşmemizi yenilemek ister misiniz?\n\nTrustline Estate • Trust 360`,
-              read: false,
-              createdAt: "Acil (30 Gün)",
-              urgency: "high",
-            });
-          }
-        }
-      });
-    }
-
     // 4. Kira Sözleşmesi Bitiş Alarmı (Kademeli: 60 Gün Sarı Bilgilendirme / 30 Gün Kırmızı Acil)
     if (isRuleEnabled("rule-contract-expiration")) {
       rentals.forEach((r) => {
-        if (!r.active || !r.contractEnd) return;
+        if (r.active === false || !r.contractEnd) return;
         const isAssigned =
           (r.assignedToId && (
             r.assignedToId === currentUser.id ||
@@ -1827,18 +1627,12 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       setNotifications((prev) => [...newNotifications, ...prev]);
     }
 
-    setAutomationRules((prev) => {
-      const updated = prev.map((r) => ({
+    setAutomationRules((prev) =>
+      prev.map((r) => ({
         ...r,
         lastTriggeredAt: r.enabled ? "Az önce çalıştırıldı" : (r.lastTriggeredAt || "Devre Dışı"),
-      }));
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(AUTOMATION_RULES_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-      return updated;
-    });
+      }))
+    );
 
     return {
       matchesFound,
@@ -1912,6 +1706,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       localStorage.setItem("trustline_active_user", JSON.stringify(user));
       localStorage.setItem(CURRENT_USER_STORAGE_KEY, JSON.stringify(user));
     } catch {}
+
   };
 
   const login = async (usernameOrEmail: string, passwordAttempt: string) => {
@@ -2439,7 +2234,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
   };
 
 
-  const updateProperty = (id: string, updates: Partial<Property>): boolean => {
+  const updateProperty = async (id: string, updates: Partial<Property>): Promise<boolean> => {
     const prop = properties.find((p) => p.id === id);
     if (!prop) return false;
     const isStatusClosing = updates.status === "SOLD" || updates.status === "RENTED";
@@ -2457,10 +2252,11 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       ...safeUpdates,
       updatedAt: new Date().toISOString(),
     };
-    setProperties((prev) =>
-      prev.map((p) => (p.id === id ? updatedProperty : p))
-    );
-    saveProperty(updatedProperty).catch(() => {});
+    if (!await saveProperty(updatedProperty)) {
+      alert("Portföy güncellemesi Supabase’e kaydedilemedi.");
+      return false;
+    }
+    setProperties((prev) => prev.map((p) => (p.id === id ? updatedProperty : p)));
     return true;
   };
 
@@ -3037,31 +2833,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     setDeals((prev) =>
       prev.map((d) => {
         if (d.id !== id) return d;
-        const currentRate = d.exchangeRate || getCurrentExchangeRates().rates.GBP || 67.11;
-        const priceCurr = d.priceCurrency || d.currency || "GBP";
-        const commCurr = d.commissionCurrency || d.currency || "GBP";
-        const commExpected =
-          d.commissionExpected !== undefined && d.commissionExpected !== null
-            ? d.commissionExpected
-            : d.agreedPrice
-            ? d.agreedPrice * (d.dealType === "rent" ? 1.0 : 0.05)
-            : 0;
-        const priceAmount = d.agreedPrice || d.offeredPrice || d.askingPrice || 0;
-
-        let lockedPriceGbp = d.priceGbpLocked;
-        if (lockedPriceGbp === undefined || lockedPriceGbp === null) {
-          if (priceCurr === "GBP") lockedPriceGbp = priceAmount;
-          else if (priceCurr === "TRY") lockedPriceGbp = Math.round(priceAmount / currentRate);
-          else lockedPriceGbp = convertToGbp(priceAmount, priceCurr);
-        }
-
-        let lockedCommGbp = d.commissionGbpLocked;
-        if (lockedCommGbp === undefined || lockedCommGbp === null) {
-          if (commCurr === "GBP") lockedCommGbp = commExpected;
-          else if (commCurr === "TRY") lockedCommGbp = Math.round(commExpected / currentRate);
-          else lockedCommGbp = convertToGbp(commExpected, commCurr);
-        }
-
         const updated: Deal = {
           ...d,
           stage: newStage,
@@ -3070,9 +2841,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
             newStage === "won" || newStage === "lost"
               ? new Date().toISOString().split("T")[0]
               : d.closingDate,
-          exchangeRate: newStage === "won" ? (d.exchangeRate || currentRate) : d.exchangeRate,
-          priceGbpLocked: newStage === "won" ? (d.priceGbpLocked ?? lockedPriceGbp) : d.priceGbpLocked,
-          commissionGbpLocked: newStage === "won" ? (d.commissionGbpLocked ?? lockedCommGbp) : d.commissionGbpLocked,
         };
         targetDeal = updated;
         saveDeal(updated).catch(() => {});
@@ -3170,31 +2938,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       offAmount = 0;
     }
 
-    const currentRate = dealData.exchangeRate || getCurrentExchangeRates().rates.GBP || 67.11;
-    const priceCurr = dealData.priceCurrency || dealData.currency || "GBP";
-    const commCurr = dealData.commissionCurrency || dealData.currency || "GBP";
-    const commExpected =
-      dealData.commissionExpected !== undefined && dealData.commissionExpected !== null
-        ? dealData.commissionExpected
-        : dealData.agreedPrice
-        ? dealData.agreedPrice * (dealData.dealType === "rent" ? 1.0 : 0.05)
-        : 0;
-    const priceAmount = dealData.agreedPrice || dealData.offeredPrice || dealData.askingPrice || 0;
-
-    let lockedPriceGbp = dealData.priceGbpLocked;
-    if (lockedPriceGbp === undefined || lockedPriceGbp === null) {
-      if (priceCurr === "GBP") lockedPriceGbp = priceAmount;
-      else if (priceCurr === "TRY") lockedPriceGbp = Math.round(priceAmount / currentRate);
-      else lockedPriceGbp = convertToGbp(priceAmount, priceCurr);
-    }
-
-    let lockedCommGbp = dealData.commissionGbpLocked;
-    if (lockedCommGbp === undefined || lockedCommGbp === null) {
-      if (commCurr === "GBP") lockedCommGbp = commExpected;
-      else if (commCurr === "TRY") lockedCommGbp = Math.round(commExpected / currentRate);
-      else lockedCommGbp = convertToGbp(commExpected, commCurr);
-    }
-
     const dealDateIso = dealData.closingDate
       ? `${dealData.closingDate}T12:00:00.000Z`
       : new Date().toISOString();
@@ -3210,9 +2953,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       officeShareAmount: offAmount,
       partnerShareRate: partRate,
       partnerShareAmount: partAmount,
-      exchangeRate: currentRate,
-      priceGbpLocked: lockedPriceGbp,
-      commissionGbpLocked: lockedCommGbp,
     };
     removeDeletedId(DELETED_DEALS_KEY, newDeal.id);
     setDeals((prev) => {
@@ -3292,7 +3032,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     }
   };
 
-  const updateDeal = (id: string, updates: Partial<Deal>): boolean => {
+  const updateDeal = async (id: string, updates: Partial<Deal>): Promise<boolean> => {
     const deal = deals.find((d) => d.id === id);
     if (!deal) return false;
     if (!canManageDeal(deal)) {
@@ -3319,11 +3059,8 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     let extraUpdates: Partial<Deal> = {};
     if (isVolkanDeal) {
       const comm =
-        updates.commissionExpected ||
-        deal.commissionExpected ||
-        ((updates.agreedPrice || deal.agreedPrice)
-          ? (updates.agreedPrice || deal.agreedPrice) * 0.05
-          : 0);
+        updates.commissionExpected ?? deal.commissionExpected ??
+        (updates.agreedPrice ?? deal.agreedPrice ?? 0) * ((updates.dealType ?? deal.dealType) === "rent" ? 1 : 0.05);
       const sharing = updates.sharingType || deal.sharingType || "none";
       let partRate = 0;
       let advRate = 100;
@@ -3351,6 +3088,12 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
         createdById: finalCreatedById,
         createdByName: finalCreatedByName,
       };
+    }
+
+    const updatedDeal: Deal = { ...deal, ...updates, ...extraUpdates };
+    if (!await saveDeal(updatedDeal)) {
+      alert("İşlem Supabase’e kaydedilemedi. Lütfen bağlantıyı kontrol edip tekrar deneyin.");
+      return false;
     }
 
     // Broker onayı verildiğinde (önceden onaysızken şimdi onaylandıysa)
@@ -3393,11 +3136,9 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       }
     }
 
-    const updatedDeal: Deal = { ...deal, ...updates, ...extraUpdates };
     setDeals((prev) =>
       prev.map((d) => (d.id === id ? updatedDeal : d))
     );
-    saveDeal(updatedDeal).catch(() => {});
 
     // EĞER İŞLEM WON AŞAMASINA GEÇTİYSE BAĞLI PORTFÖYÜ PASİFE ÇEK
     const finalStage = updates.stage || deal.stage;
@@ -3409,7 +3150,9 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       updatedDeal.customerId?.startsWith("hist-cust-")
     );
 
-    if (finalStage === "won" && !isHist) {
+    const changedClosedDeal = deal.stage !== "won" ||
+      updatedDeal.propertyId !== deal.propertyId || finalDealType !== deal.dealType;
+    if (finalStage === "won" && !isHist && changedClosedDeal) {
       const targetPropId = updates.propertyId || deal.propertyId;
       const targetPropTitle = normText(updates.propertyTitle || deal.propertyTitle || updates.title || deal.title);
       const isRent = finalDealType === "rent";
@@ -3820,7 +3563,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     );
   };
 
-  const renewRentalContract = (rentalId: string): boolean => {
+  const renewRentalContract = async (rentalId: string): Promise<boolean> => {
     const rental = rentals.find((r) => r.id === rentalId);
     if (!rental) return false;
     if (!canManageRental(rental)) {
@@ -3850,43 +3593,50 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       payments: extendedPayments,
     };
 
+    if (!await saveRental(updated)) {
+      alert("Sözleşme yenilemesi Supabase’e kaydedilemedi.");
+      return false;
+    }
     setRentals((prev) => prev.map((r) => (r.id === rentalId ? updated : r)));
-    saveRental(updated).catch(() => {});
+    setNotifications((previous) => previous.filter((n) => n.type !== "contract_expiring" || n.targetId !== rentalId));
     return true;
   };
 
-  const relistRentalProperty = (rentalId: string): boolean => {
+  const relistRentalProperty = async (rentalId: string): Promise<boolean> => {
     const rental = rentals.find((r) => r.id === rentalId);
-    if (!rental) return false;
+    if (!rental || rental.active === false) return false;
     if (!canManageRental(rental)) {
       alert("Bu işlem için yetkiniz bulunmuyor.");
       return false;
     }
 
-    // Kira sözleşmesini pasife al (kira takibinden düşür)
-    const updatedRental: RentalContract = {
-      ...rental,
-      active: false,
-    };
-    setRentals((prev) => prev.map((r) => (r.id === rentalId ? updatedRental : r)));
-    saveRental(updatedRental).catch(() => {});
-
-    // Bağlı portföyü bul ve durumunu AVAILABLE yap
-    const prop = properties.find(
-      (p) =>
-        p.id === rental.propertyId ||
-        p.title.toLowerCase().trim() === rental.propertyTitle.toLowerCase().trim()
-    );
-    if (prop) {
-      const updatedProp: Property = {
-        ...prop,
-        status: "AVAILABLE",
-        deletedAt: null,
-      };
-      setProperties((prev) => prev.map((p) => (p.id === prop.id ? updatedProp : p)));
-      saveProperty(updatedProp).catch(() => {});
+    const rentalTitle = normText(rental.propertyTitle);
+    const matches = rental.propertyId
+      ? properties.filter((p) => p.id === rental.propertyId)
+      : properties.filter((p) => p.listingType === "rent" && rentalTitle && normText(p.title) === rentalTitle);
+    const [property] = matches;
+    if (matches.length !== 1 || property.listingType !== "rent") {
+      alert("Sözleşmeye bağlı tek bir kiralık portföy bulunamadı. Sözleşmedeki portföy bağlantısını kontrol edin.");
+      return false;
     }
 
+    if (!await updateRentalActivity(rentalId, false)) {
+      alert("Kira sözleşmesi Supabase’de pasife alınamadı.");
+      return false;
+    }
+    const updatedAt = new Date().toISOString();
+    if (!await updatePropertyPublication(property.id, updatedAt)) {
+      const restored = await updateRentalActivity(rentalId, true);
+      alert(restored
+        ? "Portföy aktife alınamadı. Kira sözleşmesi aktif kaldı."
+        : "Portföy aktife alınamadı ve kira sözleşmesi geri açılamadı. Kira Takip ekranını kontrol edin.");
+      return false;
+    }
+    setRentals((previous) => previous.map((r) => r.id === rentalId ? { ...r, active: false } : r));
+    setProperties((previous) => previous.map((p) => p.id === property.id
+      ? { ...p, status: "AVAILABLE", deletedAt: null, updatedAt }
+      : p));
+    setNotifications((previous) => previous.filter((n) => n.type !== "contract_expiring" || n.targetId !== rentalId));
     return true;
   };
 
@@ -3941,7 +3691,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     );
   };
 
-  const reactivateProperty = (propertyId: string): boolean => {
+  const reactivateProperty = async (propertyId: string): Promise<boolean> => {
     const prop = properties.find((p) => p.id === propertyId);
     if (!prop) return false;
     if (!canManageProperty(prop)) {
@@ -3949,22 +3699,19 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       return false;
     }
 
-    const updatedProp: Property = {
-      ...prop,
-      status: "AVAILABLE",
-      deletedAt: null,
-      updatedAt: new Date().toISOString(),
-    };
-
-    setProperties((prev) => prev.map((p) => (p.id === propertyId ? updatedProp : p)));
-    saveProperty(updatedProp).catch((err) => {
-      console.warn("saveProperty error on reactivate:", err);
-    });
+    const updatedAt = new Date().toISOString();
+    if (!await updatePropertyPublication(propertyId, updatedAt)) {
+      alert("Portföy Supabase’de aktife alınamadı. Lütfen tekrar deneyin.");
+      return false;
+    }
+    setProperties((prev) => prev.map((p) => (p.id === propertyId
+      ? { ...p, status: "AVAILABLE", updatedAt, deletedAt: null }
+      : p)));
 
     return true;
   };
 
-  const deactivateProperty = (propertyId: string): boolean => {
+  const deactivateProperty = async (propertyId: string): Promise<boolean> => {
     const prop = properties.find((p) => p.id === propertyId);
     if (!prop) return false;
     if (!canManageProperty(prop)) {
@@ -3978,8 +3725,11 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       updatedAt: new Date().toISOString(),
     };
 
+    if (!await saveProperty(updatedProp)) {
+      alert("Portföy Supabase’de pasife alınamadı.");
+      return false;
+    }
     setProperties((prev) => prev.map((p) => (p.id === propertyId ? updatedProp : p)));
-    saveProperty(updatedProp).catch(() => {});
     return true;
   };
 
@@ -4084,208 +3834,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       return updated;
     });
     deleteMandateFromDb(id).catch(() => {});
-    return true;
-  };
-
-  // ==========================================
-  // TRUST 360 - PROFESYONEL MÜLK YÖNETİMİ
-  // ==========================================
-
-  const canManageTrust360 = (contract?: Trust360Contract | null): boolean => {
-    if (!contract) return false;
-    if (isBroker) return true;
-    return contract.assignedToId === currentUser.id;
-  };
-
-  const addTrust360Contract = (
-    data: Omit<Trust360Contract, "id" | "createdAt" | "expenses" | "checklist">
-  ): Trust360Contract => {
-    const finalAssignedToId = isBroker ? (data.assignedToId || currentUser.id) : currentUser.id;
-    const finalAssignedToName = isBroker
-      ? (data.assignedToName || (users.find((u) => u.id === data.assignedToId)?.name || currentUser.name))
-      : currentUser.name;
-
-    const newContract: Trust360Contract = {
-      ...data,
-      assignedToId: finalAssignedToId,
-      assignedToName: finalAssignedToName,
-      id: `t360-${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      expenses: [],
-      checklist: createDefaultTrust360Checklist(),
-    };
-
-    removeDeletedId(DELETED_TRUST360_KEY, newContract.id);
-    setTrust360Contracts((prev) => {
-      const updated = [newContract, ...prev.filter((c) => c.id !== newContract.id)];
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(TRUST360_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-      return updated;
-    });
-
-    return newContract;
-  };
-
-  const updateTrust360Contract = (id: string, updates: Partial<Trust360Contract>): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === id);
-    if (!contract) return false;
-    if (!canManageTrust360(contract)) {
-      alert("Bu Trust 360 sözleşmesi size ait değildir. Yalnızca sahibi veya ofis düzenleyebilir.");
-      return false;
-    }
-    const safeUpdates = { ...updates, updatedAt: new Date().toISOString() };
-    if (!isBroker) {
-      safeUpdates.assignedToId = contract.assignedToId || currentUser.id;
-      safeUpdates.assignedToName = contract.assignedToName || currentUser.name;
-    }
-    const updatedContract: Trust360Contract = { ...contract, ...safeUpdates };
-    setTrust360Contracts((prev) => {
-      const updated = prev.map((c) => (c.id === id ? updatedContract : c));
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(TRUST360_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-      return updated;
-    });
-    return true;
-  };
-
-  const deleteTrust360Contract = (id: string): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === id);
-    if (!contract) return false;
-    if (!canManageTrust360(contract)) {
-      alert("Bu Trust 360 sözleşmesi size ait değildir. Yalnızca sahibi veya ofis silebilir.");
-      return false;
-    }
-    addDeletedId(DELETED_TRUST360_KEY, id);
-    setTrust360Contracts((prev) => {
-      const updated = prev.filter((c) => c.id !== id);
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(TRUST360_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-      return updated;
-    });
-    return true;
-  };
-
-  const addTrust360Expense = (
-    contractId: string,
-    expense: Omit<Trust360Expense, "id" | "createdAt">
-  ): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === contractId);
-    if (!contract || !canManageTrust360(contract)) return false;
-
-    const newExpense: Trust360Expense = {
-      ...expense,
-      id: `t360exp-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-      createdAt: new Date().toISOString(),
-    };
-
-    setTrust360Contracts((prev) =>
-      prev.map((c) => {
-        if (c.id === contractId) {
-          return {
-            ...c,
-            expenses: [newExpense, ...(c.expenses || [])],
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return c;
-      })
-    );
-    return true;
-  };
-
-  const updateTrust360Expense = (
-    contractId: string,
-    expenseId: string,
-    updates: Partial<Trust360Expense>
-  ): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === contractId);
-    if (!contract || !canManageTrust360(contract)) return false;
-
-    setTrust360Contracts((prev) =>
-      prev.map((c) => {
-        if (c.id === contractId) {
-          return {
-            ...c,
-            expenses: (c.expenses || []).map((exp) =>
-              exp.id === expenseId ? { ...exp, ...updates, updatedAt: new Date().toISOString() } : exp
-            ),
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return c;
-      })
-    );
-    return true;
-  };
-
-  const deleteTrust360Expense = (contractId: string, expenseId: string): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === contractId);
-    if (!contract || !canManageTrust360(contract)) return false;
-
-    setTrust360Contracts((prev) =>
-      prev.map((c) => {
-        if (c.id === contractId) {
-          return {
-            ...c,
-            expenses: (c.expenses || []).filter((exp) => exp.id !== expenseId),
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return c;
-      })
-    );
-    return true;
-  };
-
-  const updateTrust360Checklist = (
-    contractId: string,
-    checklist: Trust360ChecklistItem[]
-  ): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === contractId);
-    if (!contract || !canManageTrust360(contract)) return false;
-
-    setTrust360Contracts((prev) =>
-      prev.map((c) => {
-        if (c.id === contractId) {
-          return {
-            ...c,
-            checklist,
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return c;
-      })
-    );
-    return true;
-  };
-
-  const toggleTrust360FeeStatus = (contractId: string): boolean => {
-    const contract = trust360Contracts.find((c) => c.id === contractId);
-    if (!contract || !canManageTrust360(contract)) return false;
-
-    const nextPaid = contract.feePaymentStatus !== "paid";
-    setTrust360Contracts((prev) =>
-      prev.map((c) => {
-        if (c.id === contractId) {
-          return {
-            ...c,
-            feePaymentStatus: nextPaid ? "paid" : "pending",
-            feePaidDate: nextPaid ? new Date().toISOString().split("T")[0] : undefined,
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return c;
-      })
-    );
     return true;
   };
 
@@ -4519,16 +4067,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
         addMandateContract,
         updateMandateContract,
         deleteMandateContract,
-        trust360Contracts,
-        canManageTrust360,
-        addTrust360Contract,
-        updateTrust360Contract,
-        deleteTrust360Contract,
-        addTrust360Expense,
-        updateTrust360Expense,
-        deleteTrust360Expense,
-        updateTrust360Checklist,
-        toggleTrust360FeeStatus,
         isBroker,
         isAuthenticated,
         login,

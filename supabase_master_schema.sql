@@ -1,8 +1,7 @@
 -- ==============================================================================
 -- TRUSTLINE REAL ESTATE CRM — 2026 TEK MASTER SQL ŞEMASI & GÜNCELLEME BETİĞİ
 -- ==============================================================================
--- Bu betik, Trustline CRM sisteminin TÜM tablolarını, yeni eklenen Trust 360
--- modülünü, yapay zekalı fiziki arşiv işlem kapama kolonlarını, aidat ve pul
+-- Bu betik, Trustline CRM tablolarını, arşiv işlem kapama kolonlarını, aidat ve pul
 -- takiplerini güvenli şekilde kurar ve günceller.
 --
 -- MEVCUT VERİLERİNİZİ SİLMEZ (IF NOT EXISTS ve ON CONFLICT kullanılır).
@@ -333,38 +332,6 @@ CREATE TABLE IF NOT EXISTS mandates (
     "createdAt" TIMESTAMPTZ DEFAULT NOW()
 );
 
--- ==============================================================================
--- 8. TRUST 360 KİRA & MÜLK YÖNETİMİ (trust360_contracts)
--- ==============================================================================
-CREATE TABLE IF NOT EXISTS trust360_contracts (
-    id TEXT PRIMARY KEY,
-    "propertyId" TEXT,
-    "propertyTitle" TEXT NOT NULL,
-    "propertyType" TEXT DEFAULT 'Daire',
-    region TEXT,
-    "ownerCustomerId" TEXT,
-    "ownerName" TEXT NOT NULL,
-    "ownerPhone" TEXT NOT NULL,
-    "ownerWhatsapp" TEXT,
-    "tenantName" TEXT,
-    "tenantPhone" TEXT,
-    "annualFee" NUMERIC(15,2) DEFAULT 450,
-    currency TEXT DEFAULT 'GBP',
-    "feePaymentStatus" TEXT DEFAULT 'paid', -- paid | pending
-    "feePaidDate" TEXT,
-    "startDate" TEXT NOT NULL,
-    "endDate" TEXT NOT NULL,
-    active BOOLEAN DEFAULT TRUE,
-    status TEXT DEFAULT 'active', -- active, expiring_soon, expired, cancelled
-    "contractNumber" TEXT,
-    notes TEXT,
-    "assignedToId" TEXT,
-    "assignedToName" TEXT,
-    expenses JSONB DEFAULT '[]'::jsonb,
-    checklist JSONB DEFAULT '[]'::jsonb,
-    "createdAt" TIMESTAMPTZ DEFAULT NOW(),
-    "updatedAt" TIMESTAMPTZ DEFAULT NOW()
-);
 
 -- ==============================================================================
 -- 9. GÜVENLİK VE ROW LEVEL SECURITY (RLS) POLİTİKALARI
@@ -376,7 +343,6 @@ ALTER TABLE follow_ups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE deals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rentals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mandates ENABLE ROW LEVEL SECURITY;
-ALTER TABLE trust360_contracts ENABLE ROW LEVEL SECURITY;
 
 -- Eski politikaları temizleyip güncel olanları ekle
 DROP POLICY IF EXISTS "Public access on users" ON users;
@@ -386,7 +352,6 @@ DROP POLICY IF EXISTS "Public access on follow_ups" ON follow_ups;
 DROP POLICY IF EXISTS "Public access on deals" ON deals;
 DROP POLICY IF EXISTS "Public access on rentals" ON rentals;
 DROP POLICY IF EXISTS "Public access on mandates" ON mandates;
-DROP POLICY IF EXISTS "Public access on trust360_contracts" ON trust360_contracts;
 
 CREATE POLICY "Public access on users" ON users FOR ALL TO public USING (true) WITH CHECK (true);
 CREATE POLICY "Public access on customers" ON customers FOR ALL TO public USING (true) WITH CHECK (true);
@@ -395,7 +360,6 @@ CREATE POLICY "Public access on follow_ups" ON follow_ups FOR ALL TO public USIN
 CREATE POLICY "Public access on deals" ON deals FOR ALL TO public USING (true) WITH CHECK (true);
 CREATE POLICY "Public access on rentals" ON rentals FOR ALL TO public USING (true) WITH CHECK (true);
 CREATE POLICY "Public access on mandates" ON mandates FOR ALL TO public USING (true) WITH CHECK (true);
-CREATE POLICY "Public access on trust360_contracts" ON trust360_contracts FOR ALL TO public USING (true) WITH CHECK (true);
 
 -- Anonim ve Authenticated rollere tam yetki tanımla
 GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
@@ -497,7 +461,7 @@ ON CONFLICT (id) DO UPDATE SET
 DO $$
 BEGIN
   BEGIN
-    ALTER PUBLICATION supabase_realtime ADD TABLE users, customers, properties, follow_ups, deals, rentals, mandates, trust360_contracts;
+    ALTER PUBLICATION supabase_realtime ADD TABLE users, customers, properties, follow_ups, deals, rentals, mandates;
   EXCEPTION WHEN duplicate_object THEN
     NULL;
   END;

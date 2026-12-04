@@ -358,7 +358,7 @@ export function NotificationCenterDrawer({
                     {/* Kira Sözleşmesi Bitenler İçin 3 Net Hızlı Aksiyon */}
                     {notif.type === "contract_expiring" && (() => {
                       const linkedRental = notif.targetId ? rentals.find((r) => r.id === notif.targetId) : undefined;
-                      if (!linkedRental) return null;
+                      if (!linkedRental || linkedRental.active === false) return null;
                       return (
                         <div className="p-2.5 bg-amber-50 border border-amber-300 space-y-2 mb-2">
                           <div className="text-[11px] font-bold text-amber-950 font-mono">
@@ -367,9 +367,8 @@ export function NotificationCenterDrawer({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => {
-                                renewRentalContract(linkedRental.id);
-                                markNotificationAsRead(notif.id);
+                              onClick={async () => {
+                                await renewRentalContract(linkedRental.id);
                               }}
                               className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-mono font-bold text-[10px] flex items-center gap-1 cursor-pointer shadow-2xs"
                               title="Sözleşmeyi 1 yıl uzatır"
@@ -379,9 +378,8 @@ export function NotificationCenterDrawer({
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                relistRentalProperty(linkedRental.id);
-                                markNotificationAsRead(notif.id);
+                              onClick={async () => {
+                                await relistRentalProperty(linkedRental.id);
                               }}
                               className="px-2 py-1 bg-[#00adb5] hover:bg-[#00939a] text-white font-mono font-bold text-[10px] flex items-center gap-1 cursor-pointer shadow-2xs"
                               title="Portföyü aktife alıp yeniden yayınlar"

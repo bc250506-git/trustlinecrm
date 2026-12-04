@@ -1,5 +1,6 @@
 "use client";
 
+import { normalizeCurrency } from "@/lib/currency";
 import React, { useState, useRef, useEffect } from "react";
 import { useStore } from "@/lib/store";
 import { Deal, Currency, DealSharingType } from "@/lib/types";
@@ -250,22 +251,8 @@ function parseAiDataToDeal(
   const todayStr = new Date().toISOString().split("T")[0];
   const closingDateIso = toISODate(d.closingDate) || toISODate(d.reportDate) || todayStr;
   const reportDateIso = toISODate(d.reportDate) || closingDateIso;
-
-  const priceCurrVal: Currency = ["GBP", "TRY", "USD", "EUR"].includes(
-    String(d.closingCurrency || d.listingCurrency || "").toUpperCase()
-  )
-    ? (String(d.closingCurrency || d.listingCurrency).toUpperCase() as Currency)
-    : ["GBP", "TRY", "USD", "EUR"].includes(String(d.currency || "").toUpperCase())
-    ? (String(d.currency).toUpperCase() as Currency)
-    : "GBP";
-
-  const commCurrVal: Currency = ["GBP", "TRY", "USD", "EUR"].includes(
-    String(d.commissionCurrency || "").toUpperCase()
-  )
-    ? (String(d.commissionCurrency).toUpperCase() as Currency)
-    : ["GBP", "TRY", "USD", "EUR"].includes(String(d.currency || "").toUpperCase())
-    ? (String(d.currency).toUpperCase() as Currency)
-    : priceCurrVal;
+  const priceCurrVal = normalizeCurrency(d.closingCurrency) ?? normalizeCurrency(d.listingCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
+  const commCurrVal = normalizeCurrency(d.commissionCurrency) ?? normalizeCurrency(d.currency) ?? priceCurrVal;
 
   return {
     id: `hist-deal-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
@@ -511,22 +498,9 @@ export function AddHistoricalDealModal({
         setLeadChannel(match || ls);
       }
       // Kurları bağımsız olarak tespit et ve ata
-      let parsedPriceCurr: Currency = "GBP";
-      if (d.closingCurrency && ["GBP", "TRY", "USD", "EUR"].includes(String(d.closingCurrency).toUpperCase())) {
-        parsedPriceCurr = String(d.closingCurrency).toUpperCase() as Currency;
-      } else if (d.listingCurrency && ["GBP", "TRY", "USD", "EUR"].includes(String(d.listingCurrency).toUpperCase())) {
-        parsedPriceCurr = String(d.listingCurrency).toUpperCase() as Currency;
-      } else if (d.currency && ["GBP", "TRY", "USD", "EUR"].includes(String(d.currency).toUpperCase())) {
-        parsedPriceCurr = String(d.currency).toUpperCase() as Currency;
-      }
+      const parsedPriceCurr = normalizeCurrency(d.closingCurrency) ?? normalizeCurrency(d.listingCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
+      const parsedCommCurr = normalizeCurrency(d.commissionCurrency) ?? normalizeCurrency(d.currency) ?? parsedPriceCurr;
       setPriceCurrency(parsedPriceCurr);
-
-      let parsedCommCurr: Currency = parsedPriceCurr;
-      if (d.commissionCurrency && ["GBP", "TRY", "USD", "EUR"].includes(String(d.commissionCurrency).toUpperCase())) {
-        parsedCommCurr = String(d.commissionCurrency).toUpperCase() as Currency;
-      } else if (d.currency && ["GBP", "TRY", "USD", "EUR"].includes(String(d.currency).toUpperCase())) {
-        parsedCommCurr = String(d.currency).toUpperCase() as Currency;
-      }
       setCommissionCurrency(parsedCommCurr);
       setCurrency(parsedCommCurr);
 
@@ -952,8 +926,8 @@ export function AddHistoricalDealModal({
     setDepositDate(d.depositDate || "");
     setDealDuration(d.durationText || "");
     setLeadChannel(d.leadChannel || "");
-    setPriceCurrency(d.priceCurrency || d.currency || "GBP");
-    setCommissionCurrency(d.commissionCurrency || d.currency || "GBP");
+    setPriceCurrency(normalizeCurrency(d.priceCurrency) ?? normalizeCurrency(d.currency) ?? "GBP");
+    setCommissionCurrency(normalizeCurrency(d.commissionCurrency) ?? normalizeCurrency(d.currency) ?? "GBP");
     setCurrency(d.currency || "GBP");
     setListingPrice(d.askingPrice ? String(d.askingPrice) : "");
     setClosingPrice(d.agreedPrice ? String(d.agreedPrice) : "");

@@ -1,3 +1,4 @@
+import { normalizeCurrency } from "../currency";
 import { createClient } from "./client";
 import {
   Customer,
@@ -161,11 +162,11 @@ export async function saveProperty(property: Partial<Property>): Promise<boolean
     if (cleanProp.ownerCustomerId === undefined) {
       cleanProp.ownerCustomerId = null;
     }
-    const { error } = await supabase.from("properties").upsert(cleanProp);
+    const { error } = await supabase.from("properties").upsert(cleanProp).select("id").single();
     if (!error) return true;
     if (error.code === "PGRST204" || error.message?.includes("column")) {
       const { linkedPropertyId, ...safeProp } = cleanProp;
-      const { error: safeErr } = await supabase.from("properties").upsert(safeProp);
+      const { error: safeErr } = await supabase.from("properties").upsert(safeProp).select("id").single();
       if (safeErr) console.warn("Supabase safe upsert error:", safeErr);
       return !safeErr;
     }
@@ -173,6 +174,28 @@ export async function saveProperty(property: Partial<Property>): Promise<boolean
     return false;
   } catch (err) {
     console.warn("Supabase saveProperty exception:", err);
+    return false;
+  }
+}
+
+export async function updatePropertyPublication(id: string, updatedAt: string): Promise<boolean> {
+  try {
+    const { error } = await supabase.from("properties")
+      .update({ status: "AVAILABLE", deletedAt: null, updatedAt })
+      .eq("id", id).select("id").single();
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateRentalActivity(id: string, active: boolean): Promise<boolean> {
+  try {
+    const update = supabase.from("rentals").update({ active }).eq("id", id);
+    const expected = active ? update.eq("active", false) : update.or("active.eq.true,active.is.null");
+    const { error } = await expected.select("id").single();
+    return !error;
+  } catch {
     return false;
   }
 }
@@ -241,8 +264,7 @@ const SUPABASE_DEAL_COLUMNS = new Set([
   "closingDate", "closingNotes", "notes", "dealDate", "createdById",
   "createdByName", "createdAt",
   "priceCurrency", "commissionCurrency", "isHistorical", "reportDate",
-  "archiveDocumentUrl", "archiveDocumentName",
-  "archive_document_url", "archive_document_name", "is_historical", "report_date"
+  "archiveDocumentUrl", "archiveDocumentName"
 ]);
 
 export async function getDeals(): Promise<Deal[]> {
@@ -252,57 +274,41 @@ export async function getDeals(): Promise<Deal[]> {
     if (error || !data) {
       return [];
     }
-    return data.map((d: any) => {
-      let isHist = Boolean(d.isHistorical || d.is_historical);
-      let repDate = d.reportDate || d.report_date;
-      let archName = d.archiveDocumentName || d.archive_document_name;
-      let archUrl = d.archiveDocumentUrl || d.archive_document_url;
-      let priceCurr = d.priceCurrency || d.price_currency;
-      let commCurr = d.commissionCurrency || d.commission_currency;
-      let cleanNotes = d.notes;
-      let exchangeRate = d.exchangeRate || d.exchange_rate;
-      let commissionGbpLocked = d.commissionGbpLocked || d.commission_gbp_locked;
-      let priceGbpLocked = d.priceGbpLocked || d.price_gbp_locked;
-
-      // notes içindeki [HISTORICAL:...] veya [DEAL_META:...] metadata etiketini çözümle
-      if (d.notes && typeof d.notes === "string" && (d.notes.startsWith("[HISTORICAL:") || d.notes.startsWith("[DEAL_META:"))) {
-        const startTag = d.notes.startsWith("[HISTORICAL:") ? "[HISTORICAL:" : "[DEAL_META:";
-        const endIdx = d.notes.indexOf("]");
-        if (endIdx !== -1) {
-          try {
-            const metaStr = d.notes.substring(startTag.length, endIdx);
-            const meta = JSON.parse(metaStr);
-            isHist = meta.isHistorical ?? isHist;
-            repDate = meta.reportDate || repDate;
-            archName = meta.archiveDocumentName || archName;
-            archUrl = meta.archiveDocumentUrl || archUrl;
-            priceCurr = meta.priceCurrency || priceCurr;
-            commCurr = meta.commissionCurrency || commCurr;
-            exchangeRate = meta.exchangeRate ?? exchangeRate;
-            commissionGbpLocked = meta.commissionGbpLocked ?? commissionGbpLocked;
-            priceGbpLocked = meta.priceGbpLocked ?? priceGbpLocked;
-            cleanNotes = d.notes.substring(endIdx + 1).replace(/^\n+/, "");
-          } catch {}
-        }
-      }
-
-      return {
-        ...d,
-        isHistorical: isHist,
-        reportDate: repDate,
-        archiveDocumentName: archName,
-        archiveDocumentUrl: archUrl,
-        priceCurrency: priceCurr || (d.currency === "TRY" ? "GBP" : d.currency) || "GBP",
-        commissionCurrency: commCurr || d.currency || "TRY",
-        exchangeRate: exchangeRate ? Number(exchangeRate) : undefined,
-        commissionGbpLocked: commissionGbpLocked !== undefined && commissionGbpLocked !== null ? Number(commissionGbpLocked) : undefined,
-        priceGbpLocked: priceGbpLocked !== undefined && priceGbpLocked !== null ? Number(priceGbpLocked) : undefined,
-        notes: cleanNotes,
-      } as Deal;
-    });
+    return data.map(decodeDeal);
   } catch {
     return [];
   }
+}
+
+function readDealMetadata(notes?: string | null) {
+  const match = notes?.match(/^\[HISTORICAL:(\{[^\n]*\})\](?:\n|$)/);
+  if (!match) return { notes };
+  try {
+    return { metadata: JSON.parse(match[1]), notes: notes?.slice(match[0].length).replace(/^\n+/, "") };
+  } catch {
+    return { notes };
+  }
+}
+
+export function decodeDeal(row: Deal & Record<string, unknown>): Deal {
+  const { metadata, notes } = readDealMetadata(row.notes);
+  const legacyCurrency = normalizeCurrency(row.currency);
+  const priceCurrency = normalizeCurrency(metadata?.priceCurrency ?? row.priceCurrency ?? row.price_currency)
+    ?? (legacyCurrency === "TRY" ? "GBP" : legacyCurrency) ?? "GBP";
+  const commissionCurrency = normalizeCurrency(metadata?.commissionCurrency ?? row.commissionCurrency ?? row.commission_currency)
+    ?? legacyCurrency ?? "GBP";
+  return {
+    ...row,
+    isHistorical: metadata?.isHistorical ?? Boolean(row.isHistorical || row.is_historical),
+    reportDate: metadata?.reportDate ?? row.reportDate ?? row.report_date as string | undefined,
+    archiveDocumentName: metadata?.archiveDocumentName ?? row.archiveDocumentName ?? row.archive_document_name as string | undefined,
+    archiveDocumentUrl: metadata?.archiveDocumentUrl ?? row.archiveDocumentUrl ?? row.archive_document_url as string | undefined,
+    exchangeRate: metadata?.exchangeRate ?? row.exchangeRate,
+    currency: commissionCurrency,
+    priceCurrency,
+    commissionCurrency,
+    notes: notes ?? undefined,
+  };
 }
 
 export async function saveDeal(deal: Partial<Deal>): Promise<boolean> {
@@ -312,32 +318,18 @@ export async function saveDeal(deal: Partial<Deal>): Promise<boolean> {
       deal.propertyId?.startsWith("hist-prop-") ||
       deal.customerId?.startsWith("hist-cust-")
     );
-    let rawNotes = deal.notes || "";
-
-    // Mevcut bir [HISTORICAL:...] veya [DEAL_META:...] etiketi varsa temizle
-    if (rawNotes.startsWith("[HISTORICAL:") || rawNotes.startsWith("[DEAL_META:")) {
-      const endIdx = rawNotes.indexOf("]");
-      if (endIdx !== -1) {
-        rawNotes = rawNotes.substring(endIdx + 1).replace(/^\n+/, "");
-      }
-    }
-
-    const meta: Record<string, any> = {};
-    if (isHist) meta.isHistorical = true;
-    if (deal.reportDate) meta.reportDate = deal.reportDate;
-    if (deal.archiveDocumentName) meta.archiveDocumentName = deal.archiveDocumentName;
-    if (deal.archiveDocumentUrl) meta.archiveDocumentUrl = deal.archiveDocumentUrl;
-    if (deal.priceCurrency) meta.priceCurrency = deal.priceCurrency;
-    if (deal.commissionCurrency) meta.commissionCurrency = deal.commissionCurrency;
-    if (deal.exchangeRate) meta.exchangeRate = deal.exchangeRate;
-    if (deal.commissionGbpLocked !== undefined && deal.commissionGbpLocked !== null) meta.commissionGbpLocked = deal.commissionGbpLocked;
-    if (deal.priceGbpLocked !== undefined && deal.priceGbpLocked !== null) meta.priceGbpLocked = deal.priceGbpLocked;
-
-    let payloadNotes = rawNotes;
-    if (Object.keys(meta).length > 0) {
-      const prefix = isHist ? "[HISTORICAL:" : "[DEAL_META:";
-      payloadNotes = `${prefix}${JSON.stringify(meta)}]` + (rawNotes ? `\n${rawNotes}` : "");
-    }
+    const rawNotes = readDealMetadata(deal.notes).notes ?? "";
+    const priceCurrency = normalizeCurrency(deal.priceCurrency) ?? normalizeCurrency(deal.currency);
+    const commissionCurrency = normalizeCurrency(deal.commissionCurrency) ?? normalizeCurrency(deal.currency);
+    const metadata = {
+      isHistorical: isHist,
+      reportDate: deal.reportDate,
+      archiveDocumentName: deal.archiveDocumentName,
+      exchangeRate: deal.exchangeRate,
+      priceCurrency,
+      commissionCurrency,
+    };
+    const encodeNotes = (fields: object) => "[HISTORICAL:" + JSON.stringify(fields) + "]" + (rawNotes ? "\n" + rawNotes : "");
 
     // Yalnızca Supabase PostgreSQL tablosunda tanımlı olan sütunları gönder
     const cleanPayload: Record<string, any> = {};
@@ -346,25 +338,21 @@ export async function saveDeal(deal: Partial<Deal>): Promise<boolean> {
         cleanPayload[key] = val;
       }
     }
-    cleanPayload.notes = payloadNotes;
-
-    const { error } = await supabase.from("deals").upsert(cleanPayload);
-    if (error) {
-      // Eğer archiveDocumentUrl kolonu henüz veritabanında yoksa veya payload boyutu büyük geldiyse, onu hariç tutarak tekrar dene
-      if (cleanPayload.archiveDocumentUrl || cleanPayload.archive_document_url) {
-        delete cleanPayload.archiveDocumentUrl;
-        delete cleanPayload.archive_document_url;
-        const retryRes = await supabase.from("deals").upsert(cleanPayload);
-        if (retryRes.error) {
-          console.warn("Supabase deals fallback upsert error:", retryRes.error.message);
-          return false;
-        }
-        return true;
+    Object.assign(cleanPayload, { notes: encodeNotes(metadata), currency: commissionCurrency, priceCurrency, commissionCurrency });
+    for (;;) {
+      const { error } = await supabase.from("deals").upsert(cleanPayload).select("id").single();
+      if (!error) return true;
+      const missing = error.code === "PGRST204" && error.message.match(/'([^']+)' column/)?.[1];
+      if (!missing || !Object.prototype.hasOwnProperty.call(cleanPayload, missing) ||
+          !(Object.prototype.hasOwnProperty.call(metadata, missing) || missing === "archiveDocumentUrl")) {
+        console.warn("Supabase deals upsert error:", error.message);
+        return false;
       }
-      console.warn("Supabase deals upsert error:", error.message);
-      return false;
+      if (missing === "archiveDocumentUrl") {
+        cleanPayload.notes = encodeNotes({ ...metadata, archiveDocumentUrl: deal.archiveDocumentUrl });
+      }
+      delete cleanPayload[missing];
     }
-    return true;
   } catch (err) {
     console.warn("Supabase deals save error:", err);
     return false;
@@ -437,7 +425,7 @@ export async function getRentals(): Promise<RentalContract[]> {
 export async function saveRental(rental: Partial<RentalContract>): Promise<boolean> {
   try {
     // 1. Önce doğrudan upsert dene
-    const { error } = await supabase.from("rentals").upsert(rental);
+    const { error } = await supabase.from("rentals").upsert(rental).select("id").single();
     if (!error) return true;
 
     // 2. Eğer şema uyumsuzluğu varsa
@@ -482,7 +470,7 @@ export async function saveRental(rental: Partial<RentalContract>): Promise<boole
         : `<!--RENTAL_META:${JSON.stringify(meta)}-->`;
     }
 
-    const { error: safeError } = await supabase.from("rentals").upsert(safePayload);
+    const { error: safeError } = await supabase.from("rentals").upsert(safePayload).select("id").single();
     if (safeError) {
       console.error("Kritik: saveRental güvenli payload ile de başarısız oldu:", safeError);
       return false;
@@ -656,6 +644,34 @@ export async function saveUserCredentialsToSupabase(
 export async function upsertUserToSupabase(user: User): Promise<boolean> {
   try {
     const { error } = await supabase.from("users").upsert(user);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function saveUserNotificationRulesToSupabase(
+  userId: string,
+  rules: Record<string, boolean>
+): Promise<boolean> {
+  try {
+    const { data: user, error: readError } = await supabase
+      .from("users")
+      .select("permissions")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (readError || !user) return false;
+    const existingPerms = user.permissions ?? {};
+    const updatedPerms = { ...existingPerms, notificationRules: rules };
+
+    const { error } = await supabase
+      .from("users")
+      .update({ permissions: updatedPerms })
+      .eq("id", userId)
+      .select("id")
+      .single();
+
     return !error;
   } catch {
     return false;

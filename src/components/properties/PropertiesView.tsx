@@ -223,7 +223,7 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
     setEditImageUrl(p.imageUrl || p.photos?.[0]?.url || undefined);
   };
 
-  const handleDeactivateProperty = (p: Property) => {
+  const handleDeactivateProperty = async (p: Property) => {
     if (!canManageProperty(p)) {
       alert("Bu portföy üzerinde işlem yetkiniz bulunmuyor.");
       return;
@@ -233,7 +233,7 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
         `"${p.title}" portföyünü işlem kapama yapmadan geçici olarak pasife almak istiyor musunuz?\n\nİlan canlı yayından kalkacak ve 'Satılan & Kiralanan (Pasif) Portföyler' bölümüne taşınacaktır. İstediğiniz zaman 'Aktife Al' butonuyla tek tıkla yeniden canlı havuzuna döndürebilirsiniz.`
       )
     ) {
-      deactivateProperty(p.id);
+      if (!await deactivateProperty(p.id)) return;
       if (activePropertyDetail?.id === p.id) {
         setActivePropertyDetail(null);
       }
@@ -249,7 +249,7 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
     setEditSubRegion(regions[0] || "");
   };
 
-  const handleSavePropertyEdit = (e: React.FormEvent) => {
+  const handleSavePropertyEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingProperty) return;
 
@@ -314,7 +314,7 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
       photos,
     };
 
-    const success = updateProperty(editingProperty.id, updates);
+    const success = await updateProperty(editingProperty.id, updates);
     if (success) {
       if (activePropertyDetail?.id === editingProperty.id) {
         setActivePropertyDetail({
@@ -1254,13 +1254,13 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
                 {canManageProperty(p) && (
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (
                         confirm(
                           `"${p.title}" portföyünü yeniden aktife almak ve canlı ilana çekmek istiyor musunuz?`
                         )
                       ) {
-                        reactivateProperty(p.id);
+                        await reactivateProperty(p.id);
                       }
                     }}
                     className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-mono font-bold flex items-center justify-center gap-1.5 transition cursor-pointer shadow-xs"
@@ -2004,10 +2004,11 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
                   <div className="flex items-center gap-2">
                     <select
                       value={activePropertyDetail.status}
-                      onChange={(e) => {
+                      onChange={async (e) => {
                         const newStatus = e.target.value as any;
-                        updateProperty(activePropertyDetail.id, { status: newStatus });
-                        setActivePropertyDetail({ ...activePropertyDetail, status: newStatus });
+                        if (await updateProperty(activePropertyDetail.id, { status: newStatus })) {
+                          setActivePropertyDetail({ ...activePropertyDetail, status: newStatus });
+                        }
                       }}
                       className="sharp-input py-1.5 px-2 text-xs font-mono bg-white font-bold text-[#1d2566]"
                     >
@@ -2040,14 +2041,14 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
                     !isActive(activePropertyDetail) ? (
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={async () => {
                           const p = activePropertyDetail;
                           if (
                             confirm(
                               `"${p.title}" portföyünü yeniden aktife almak ve canlı ilan havuzuna çekmek istiyor musunuz?`
                             )
                           ) {
-                            reactivateProperty(p.id);
+                            if (!await reactivateProperty(p.id)) return;
                             setActivePropertyDetail(null);
                           }
                         }}
@@ -3119,14 +3120,14 @@ export function PropertiesView({ onFindMatches, selectedPropertyId }: Properties
                 {!isActive(editingProperty) ? (
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       const p = editingProperty;
                       if (
                         confirm(
                           `"${editTitle || p.title}" portföyünü yeniden aktife almak ve canlı ilan havuzuna çekmek istiyor musunuz?`
                         )
                       ) {
-                        reactivateProperty(p.id);
+                        if (!await reactivateProperty(p.id)) return;
                         setEditingProperty(null);
                       }
                     }}

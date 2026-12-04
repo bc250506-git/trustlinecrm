@@ -679,7 +679,7 @@ export function AnalyticsView() {
     let internalSharingCount = 0; // İç Paylaşım
 
     filteredDeals.forEach((d) => {
-      const vol = convertToGbp(d.agreedPrice || d.askingPrice, d.currency);
+      const { priceGbp: vol } = resolveDealCurrencies(d);
       if (d.dealType === "rent") {
         rentsCount++;
         rentsVolumeGbp += vol;

@@ -65,6 +65,61 @@ const MONTH_OPTIONS = [
   { key: "2026-12", label: "Aralık 2026", short: "Ara 26" },
 ];
 
+function getCommissionShares(d: Deal) {
+  const { commission, commCurr, commGbp, rateUsed } = resolveDealCurrencies(d);
+  const totalComm = commission;
+  const isVolkan = isVolkanDeal(d);
+
+  // Oran fallbackleri (Dış ofis, iç paylaşım veya tek danışman kuralları)
+  let fallbackAdvRate = 60;
+  let fallbackPartRate = 0;
+  let fallbackOffRate = 40;
+
+  if (isVolkan) {
+    if (d.sharingType === "external") {
+      fallbackPartRate = 50;
+      fallbackAdvRate = 50;
+      fallbackOffRate = 0;
+    } else if (d.sharingType === "internal") {
+      fallbackPartRate = 25;
+      fallbackAdvRate = 75;
+      fallbackOffRate = 0;
+    } else {
+      fallbackPartRate = 0;
+      fallbackAdvRate = 100;
+      fallbackOffRate = 0;
+    }
+  } else {
+    fallbackAdvRate = d.portfolioOrigin === "advisor" ? 60 : 50;
+    fallbackOffRate = d.portfolioOrigin === "advisor" ? 40 : 50;
+    if (d.sharingType === "external") {
+      fallbackPartRate = 50;
+      fallbackAdvRate = d.portfolioOrigin === "advisor" ? 30 : 25;
+      fallbackOffRate = d.portfolioOrigin === "advisor" ? 20 : 25;
+    } else if (d.sharingType === "internal") {
+      fallbackPartRate = 25;
+      fallbackAdvRate = d.portfolioOrigin === "advisor" ? 30 : 25;
+      fallbackOffRate = d.portfolioOrigin === "advisor" ? 45 : 50;
+    }
+  }
+
+  const advRate = isVolkan ? fallbackAdvRate : (d.advisorShareRate !== undefined ? d.advisorShareRate : fallbackAdvRate);
+  const partRate = isVolkan ? fallbackPartRate : (d.partnerShareRate !== undefined ? d.partnerShareRate : fallbackPartRate);
+  const offRate = isVolkan ? 0 : (d.officeShareRate !== undefined ? d.officeShareRate : fallbackOffRate);
+
+  const partShare = isVolkan ? Math.round((totalComm * partRate) / 100) : d.partnerShareAmount ?? Math.round((totalComm * partRate) / 100);
+  const offShare = isVolkan ? 0 : (d.officeShareAmount != null ? d.officeShareAmount : Math.round((totalComm * offRate) / 100));
+  const advShare = totalComm - partShare - offShare;
+  const toGbp = (amount: number) => commCurr === "TRY"
+    ? Math.round(amount / rateUsed)
+    : convertToGbp(amount, commCurr);
+  const offShareGbp = toGbp(offShare);
+  const partShareGbp = toGbp(partShare);
+  // Add the conversion rounding remainder to the primary advisor's share.
+  const advShareGbp = commGbp - offShareGbp - partShareGbp;
+  return { commCurr, rateUsed, advRate, offRate, partRate, advShare, offShare, partShare, advShareGbp, offShareGbp, partShareGbp };
+}
+
 export function FinanceView() {
   const {
     deals,
@@ -108,6 +163,7 @@ export function FinanceView() {
   const [editCustomerName, setEditCustomerName] = useState("");
   const [editPropertyId, setEditPropertyId] = useState("");
   const [editPropertyTitle, setEditPropertyTitle] = useState("");
+  const [savingDeal, setSavingDeal] = useState(false);
   const [editCurrency, setEditCurrency] = useState<Currency>("GBP");
   const [editPriceCurrency, setEditPriceCurrency] = useState<Currency>("GBP");
   const [editAgreedPrice, setEditAgreedPrice] = useState("");
@@ -472,88 +528,20 @@ export function FinanceView() {
     return sum + priceGbp;
   }, 0);
 
-  const totalCommissionGbp = filteredDeals.reduce((sum, d) => {
-    const { commGbp } = resolveDealCurrencies(d);
-    // Belirli bir danışman filtrelendiğinde veya danışman hesabında iç paylaşımlı işlem %50 bölünerek yansır
-    const isSpecificAdvisor = advisorFilter !== "ALL" || !isBroker;
-    if (isSpecificAdvisor && d.sharingType === "internal") {
-      return sum + (commGbp * 0.5);
-    }
-    return sum + commGbp;
-  }, 0);
-
-  const totalAdvisorGbp = filteredDeals.reduce((sum, d) => {
-    const { commGbp, commCurr, rateUsed } = resolveDealCurrencies(d);
-    const toGbp = (amt: number) =>
-      commCurr === "GBP" ? amt : commCurr === "TRY" ? Math.round(amt / rateUsed) : convertToGbp(amt, commCurr);
-
-    const isVolkan = isVolkanDeal(d);
-    if (isVolkan) {
-      const partRate = d.sharingType === "external" ? 0.5 : d.sharingType === "internal" ? 0.25 : 0;
-      const advRate = 1 - partRate;
-      return sum + Math.round(commGbp * advRate);
-    }
-
-    if (!isBroker) {
-      // Eğer kullanıcı 2. danışman ise kendi payı d.partnerShareAmount'tur
-      if (d.partnerAdvisorId === currentUser.id) {
-        return (
-          sum +
-          (d.partnerShareAmount !== undefined
-            ? toGbp(d.partnerShareAmount)
-            : Math.round(commGbp * 0.25))
-        );
-      }
-      if (d.advisorShareAmount !== undefined) {
-        return sum + toGbp(d.advisorShareAmount);
-      }
-      const rate = d.portfolioOrigin === "advisor" ? 0.6 : 0.5;
-      return sum + Math.round(commGbp * rate);
+  const financeTotals = filteredDeals.reduce((totals, deal) => {
+    const { commGbp } = resolveDealCurrencies(deal);
+    const { advShareGbp, offShareGbp, partShareGbp } = getCommissionShares(deal);
+    totals.totalCommissionGbp += commGbp;
+    totals.totalOfficeGbp += offShareGbp;
+    if (deal.sharingType === "external") totals.totalPartnerGbp += partShareGbp;
+    if (isBroker) {
+      totals.totalAdvisorGbp += advShareGbp + (deal.sharingType === "internal" ? partShareGbp : 0);
     } else {
-      // Broker tüm danışmanlara ödenecek toplam danışman hakedişini görür (Danışman 1 + Danışman 2)
-      const advShare =
-        d.advisorShareAmount !== undefined
-          ? toGbp(d.advisorShareAmount)
-          : Math.round(commGbp * (d.portfolioOrigin === "advisor" ? 0.6 : 0.5));
-      const internalPartShare =
-        d.sharingType === "internal"
-          ? (d.partnerShareAmount !== undefined
-              ? toGbp(d.partnerShareAmount)
-              : Math.round(commGbp * 0.25))
-          : 0;
-      return sum + advShare + internalPartShare;
+      totals.totalAdvisorGbp += deal.partnerAdvisorId === currentUser.id ? partShareGbp : advShareGbp;
     }
-  }, 0);
-
-  const totalOfficeGbp = filteredDeals.reduce((sum, d) => {
-    if (isVolkanDeal(d)) return sum + 0;
-    const { commGbp, commCurr, rateUsed } = resolveDealCurrencies(d);
-    const toGbp = (amt: number) =>
-      commCurr === "GBP" ? amt : commCurr === "TRY" ? Math.round(amt / rateUsed) : convertToGbp(amt, commCurr);
-
-    if (d.officeShareAmount !== undefined) {
-      return sum + toGbp(d.officeShareAmount);
-    }
-    const rate = d.portfolioOrigin === "advisor" ? 0.4 : 0.5;
-    return sum + Math.round(commGbp * rate);
-  }, 0);
-
-  const totalPartnerGbp = filteredDeals.reduce((sum, d) => {
-    // Dış şirket ortaklığı payı
-    if (d.sharingType === "external") {
-      const { commGbp, commCurr, rateUsed } = resolveDealCurrencies(d);
-      const toGbp = (amt: number) =>
-        commCurr === "GBP" ? amt : commCurr === "TRY" ? Math.round(amt / rateUsed) : convertToGbp(amt, commCurr);
-
-      return (
-        sum +
-        (d.partnerShareAmount !== undefined
-          ? toGbp(d.partnerShareAmount)
-          : Math.round(commGbp * 0.5))
-      );
-    }
-    return sum;
-  }, 0);
+    return totals;
+  }, { totalCommissionGbp: 0, totalAdvisorGbp: 0, totalOfficeGbp: 0, totalPartnerGbp: 0 });
+  const { totalCommissionGbp, totalAdvisorGbp, totalOfficeGbp, totalPartnerGbp } = financeTotals;
 
   // Filtreleri sıfırlama
   const handleResetFilters = () => {
@@ -593,10 +581,11 @@ export function FinanceView() {
     setEditCustomerName(deal.customerName || "");
     setEditPropertyId(deal.propertyId);
     setEditPropertyTitle(deal.propertyTitle || deal.title || "");
-    setEditCurrency(deal.currency); // Ana komisyon para birimi (TRY, GBP vb.)
-    setEditPriceCurrency(deal.priceCurrency || (deal.currency === "TRY" ? "GBP" : deal.currency)); // Mülk satış/kira kuru (GBP vb.)
+    const { commCurr, priceCurr } = resolveDealCurrencies(deal);
+    setEditCurrency(commCurr);
+    setEditPriceCurrency(priceCurr);
     setEditAgreedPrice(deal.agreedPrice.toString());
-    setEditCommissionAmount(deal.commissionExpected ? deal.commissionExpected.toString() : "");
+    setEditCommissionAmount(deal.commissionExpected?.toString() ?? "");
 
     const rate =
       deal.commissionRate ||
@@ -693,9 +682,9 @@ export function FinanceView() {
   const editCalculatedOfficeShare = Math.round(editCalculatedCommission * editOfficeRate);
   const editCalculatedPartnerShare = Math.round(editCalculatedCommission * editPartnerRate);
 
-  const handleSaveEditDeal = (e: React.FormEvent) => {
+  const handleSaveEditDeal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingDeal) return;
+    if (!editingDeal || savingDeal) return;
     const agreedNumVal = Number(editAgreedPrice) || 0;
     const calcComm = editCalculatedCommission;
 
@@ -738,7 +727,8 @@ export function FinanceView() {
         ? users.find((u) => u.id === editPartnerAdvisorId)
         : null;
 
-    updateDeal(editingDeal.id, {
+    setSavingDeal(true);
+    const saved = await updateDeal(editingDeal.id, {
       title: finalPropertyTitle,
       dealType: editDealType,
       customerId: finalCustomerId,
@@ -784,7 +774,8 @@ export function FinanceView() {
       archiveDocumentName: editArchiveName,
     });
 
-    setEditingDeal(null);
+    setSavingDeal(false);
+    if (saved) setEditingDeal(null);
   };
 
   return (
@@ -1501,49 +1492,9 @@ export function FinanceView() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {sortedDeals.map((d) => {
-                  const totalComm = d.commissionExpected;
                   const isVolkan = isVolkanDeal(d);
-
-                  // Oran fallbackleri (Dış ofis, iç paylaşım veya tek danışman kuralları)
-                  let fallbackAdvRate = 60;
-                  let fallbackPartRate = 0;
-                  let fallbackOffRate = 40;
-
-                  if (isVolkan) {
-                    if (d.sharingType === "external") {
-                      fallbackPartRate = 50;
-                      fallbackAdvRate = 50;
-                      fallbackOffRate = 0;
-                    } else if (d.sharingType === "internal") {
-                      fallbackPartRate = 25;
-                      fallbackAdvRate = 75;
-                      fallbackOffRate = 0;
-                    } else {
-                      fallbackPartRate = 0;
-                      fallbackAdvRate = 100;
-                      fallbackOffRate = 0;
-                    }
-                  } else {
-                    fallbackAdvRate = d.portfolioOrigin === "advisor" ? 60 : 50;
-                    fallbackOffRate = d.portfolioOrigin === "advisor" ? 40 : 50;
-                    if (d.sharingType === "external") {
-                      fallbackPartRate = 50;
-                      fallbackAdvRate = d.portfolioOrigin === "advisor" ? 30 : 25;
-                      fallbackOffRate = d.portfolioOrigin === "advisor" ? 20 : 25;
-                    } else if (d.sharingType === "internal") {
-                      fallbackPartRate = 25;
-                      fallbackAdvRate = d.portfolioOrigin === "advisor" ? 30 : 25;
-                      fallbackOffRate = d.portfolioOrigin === "advisor" ? 45 : 50;
-                    }
-                  }
-
-                  const advRate = isVolkan ? fallbackAdvRate : (d.advisorShareRate !== undefined ? d.advisorShareRate : fallbackAdvRate);
-                  const partRate = isVolkan ? fallbackPartRate : (d.partnerShareRate !== undefined ? d.partnerShareRate : fallbackPartRate);
-                  const offRate = isVolkan ? 0 : (d.officeShareRate !== undefined ? d.officeShareRate : fallbackOffRate);
-
-                  const partShare = Math.round((totalComm * partRate) / 100);
-                  const offShare = isVolkan ? 0 : (d.officeShareAmount !== undefined ? d.officeShareAmount : Math.round((totalComm * offRate) / 100));
-                  const advShare = totalComm - partShare - offShare;
+                  const { commCurr, rateUsed, advRate, offRate, partRate, advShare, offShare, partShare,
+                    advShareGbp, offShareGbp, partShareGbp } = getCommissionShares(d);
 
                   const rawDate = d.closingDate || d.paymentDue || d.createdAt;
                   const formattedDate = rawDate ? formatDateTR(rawDate) : "—";
@@ -1685,14 +1636,8 @@ export function FinanceView() {
                       {/* 6. Toplam Komisyon */}
                       <td className="py-3 px-4 font-mono font-bold text-slate-900">
                         {(() => {
-                          const { commCurr, commGbp, rateUsed } = resolveDealCurrencies(d);
-                          const commExpected =
-                            d.commissionExpected !== undefined && d.commissionExpected !== null
-                              ? d.commissionExpected
-                              : d.agreedPrice
-                              ? d.agreedPrice * (d.dealType === "rent" ? 1.0 : 0.05)
-                              : 0;
-                          const formatted = formatWithGbpConversion(commExpected, commCurr, rateUsed, commGbp);
+                          const { commission, commCurr, commGbp, rateUsed } = resolveDealCurrencies(d);
+                          const formatted = formatWithGbpConversion(commission, commCurr, rateUsed, commGbp);
                           return (
                             <div>
                               <span className="text-[#1d2566]">{formatted.primary}</span>
@@ -1709,11 +1654,6 @@ export function FinanceView() {
                       {/* 7. Hakediş Dağılımı */}
                       <td className="py-3 px-4 font-mono text-[11px] space-y-0.5">
                         {(() => {
-                          const { commCurr, rateUsed } = resolveDealCurrencies(d);
-                          const advShareGbp = commCurr === "GBP" ? advShare : Math.round(advShare / rateUsed);
-                          const offShareGbp = commCurr === "GBP" ? offShare : Math.round(offShare / rateUsed);
-                          const partShareGbp = commCurr === "GBP" ? partShare : Math.round(partShare / rateUsed);
-
                           const advFormatted = formatWithGbpConversion(advShare, commCurr, rateUsed, advShareGbp);
                           const offFormatted = formatWithGbpConversion(offShare, commCurr, rateUsed, offShareGbp);
                           const partFormatted = formatWithGbpConversion(partShare, commCurr, rateUsed, partShareGbp);
@@ -2477,9 +2417,10 @@ export function FinanceView() {
                 </button>
                 <button
                   type="submit"
+                  disabled={savingDeal}
                   className="sharp-btn-primary px-5 py-2 font-bold text-white shadow-2xs cursor-pointer text-xs"
                 >
-                  Değişiklikleri Kaydet
+                  {savingDeal ? "Kaydediliyor..." : "Değişiklikleri Kaydet"}
                 </button>
               </div>
             </form>

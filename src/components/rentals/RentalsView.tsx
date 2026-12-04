@@ -1193,8 +1193,8 @@ export function RentalsView() {
                     {/* Aksiyon 1: Sözleşmeyi Yenile (+1 Yıl) */}
                     <button
                       type="button"
-                      onClick={() => {
-                        const ok = renewRentalContract(r.id);
+                      onClick={async () => {
+                        const ok = await renewRentalContract(r.id);
                         if (ok) {
                           setActionFeedback(
                             `✓ [${r.propertyTitle}] için sözleşme +1 yıl uzatıldı ve ödeme matrisi yeni döneme aktarıldı.`
@@ -1212,8 +1212,8 @@ export function RentalsView() {
                     {/* Aksiyon 2: Yeniden Yayınla (Aktife Al) */}
                     <button
                       type="button"
-                      onClick={() => {
-                        const ok = relistRentalProperty(r.id);
+                      onClick={async () => {
+                        const ok = await relistRentalProperty(r.id);
                         if (ok) {
                           setActionFeedback(
                             `✓ [${r.propertyTitle}] kira takibinden düşürüldü ve portföy 'AVAILABLE' (Aktif) yapılarak canlı ilan havuzuna çekildi.`

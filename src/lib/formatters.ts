@@ -1,5 +1,5 @@
 import { CustomerCategory, PropertyStatus, Currency, Deal } from "./types";
-import { convertCurrency } from "./currency";
+import { convertCurrency, normalizeCurrency } from "./currency";
 
 /**
  * Müşteri kategorisi (BUYER, SELLER, TENANT) Türkçe gösterim
@@ -361,7 +361,7 @@ export function formatFollowUpDate(dueAtStr?: string): string {
  */
 export function convertToGbp(amount: number, currency: string = "GBP"): number {
   if (!amount || !Number.isFinite(amount)) return 0;
-  const curr = (currency || "GBP").toUpperCase() as Currency;
+  const curr = normalizeCurrency(currency) ?? "GBP";
   if (curr === "GBP") return amount;
   try {
     const val = convertCurrency(amount, curr, "GBP");
@@ -388,22 +388,13 @@ export function convertToGbp(amount: number, currency: string = "GBP"): number {
 export function resolveDealCurrencies(d: Deal): {
   priceCurr: Currency;
   commCurr: Currency;
+  commission: number;
   commGbp: number;
   priceGbp: number;
   rateUsed: number;
 } {
-  let priceCurr: Currency = (d.priceCurrency || d.currency || "GBP") as Currency;
-  let commCurr: Currency = (d.commissionCurrency || d.currency || "GBP") as Currency;
-
-  // Safeguard 1: Kiralık işlemde 5.000'den büyük komisyon varsa ve GBP işaretlenmişse bu TL'dir
-  if (d.dealType === "rent" && (d.commissionExpected || 0) > 5000 && commCurr === "GBP") {
-    commCurr = "TRY";
-  }
-
-  // Safeguard 2: Kiralık işlemde 10.000'den büyük kira bedeli varsa ve GBP işaretlenmişse bu TL'dir
-  if (d.dealType === "rent" && (d.agreedPrice || 0) > 10000 && priceCurr === "GBP") {
-    priceCurr = "TRY";
-  }
+  const priceCurr = normalizeCurrency(d.priceCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
+  const commCurr = normalizeCurrency(d.commissionCurrency) ?? normalizeCurrency(d.currency) ?? "GBP";
 
   // İşlem girildiği andaki kilitli kur (varsa o, yoksa güncel referans 67.11)
   let dealRate = d.exchangeRate;
@@ -413,17 +404,15 @@ export function resolveDealCurrencies(d: Deal): {
       if (match) dealRate = parseFloat(match[1]);
     } catch {}
   }
-  const rateUsed = dealRate || 67.11;
+  const rateUsed = dealRate && Number.isFinite(dealRate) && dealRate > 0 ? dealRate : 67.11;
 
-  let priceGbp = d.priceGbpLocked;
-  if (priceGbp === undefined || priceGbp === null) {
-    if (priceCurr === "GBP") {
-      priceGbp = d.agreedPrice || d.offeredPrice || d.askingPrice || 0;
-    } else if (priceCurr === "TRY") {
-      priceGbp = Math.round((d.agreedPrice || d.offeredPrice || d.askingPrice || 0) / rateUsed);
-    } else {
-      priceGbp = convertToGbp(d.agreedPrice || d.offeredPrice || d.askingPrice || 0, priceCurr);
-    }
+  let priceGbp: number;
+  if (priceCurr === "GBP") {
+    priceGbp = d.agreedPrice || d.offeredPrice || d.askingPrice || 0;
+  } else if (priceCurr === "TRY") {
+    priceGbp = Math.round((d.agreedPrice || d.offeredPrice || d.askingPrice || 0) / rateUsed);
+  } else {
+    priceGbp = convertToGbp(d.agreedPrice || d.offeredPrice || d.askingPrice || 0, priceCurr);
   }
 
   const commExpected =
@@ -433,18 +422,16 @@ export function resolveDealCurrencies(d: Deal): {
       ? d.agreedPrice * (d.dealType === "rent" ? 1.0 : 0.05)
       : 0;
 
-  let commGbp = d.commissionGbpLocked;
-  if (commGbp === undefined || commGbp === null) {
-    if (commCurr === "GBP") {
-      commGbp = commExpected;
-    } else if (commCurr === "TRY") {
-      commGbp = Math.round(commExpected / rateUsed);
-    } else {
-      commGbp = convertToGbp(commExpected, commCurr);
-    }
+  let commGbp: number;
+  if (commCurr === "GBP") {
+    commGbp = commExpected;
+  } else if (commCurr === "TRY") {
+    commGbp = Math.round(commExpected / rateUsed);
+  } else {
+    commGbp = convertToGbp(commExpected, commCurr);
   }
 
-  return { priceCurr, commCurr, commGbp, priceGbp, rateUsed };
+  return { priceCurr, commCurr, commission: commExpected, commGbp, priceGbp, rateUsed };
 }
 
 /**
@@ -462,7 +449,7 @@ export function formatWithGbpConversion(
   conversionNote: string | null;
   fullText: string;
 } {
-  const curr = (currency || "GBP").toUpperCase() as Currency;
+  const curr = normalizeCurrency(currency) ?? "GBP";
   const currLabel = curr === "TRY" ? "TL" : curr;
   const formattedAmount = (amount || 0).toLocaleString("tr-TR");
   const primary = `${formattedAmount} ${currLabel}`;

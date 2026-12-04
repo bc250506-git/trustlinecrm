@@ -113,7 +113,7 @@ export function getAdvisorDealMetrics(deal: Deal, users: User[], advisorId?: str
   return {
     ...shares,
     volumeGbp: splitMoney(shares.priceGbp),
-    productionGbp: splitMoney(shares.commGbp),
+    productionGbp: secondaryOnly ? 0 : shares.commGbp,
     advisorGbp: secondaryOnly ? shares.partShareGbp : roundMoney(shares.advShareGbp + (bothRoles ? shares.partShareGbp : 0)),
     officeGbp: secondaryOnly && split ? roundMoney(shares.offShareGbp - primaryOfficeGbp) : primaryOfficeGbp,
     partnerGbp: secondaryOnly ? 0 : partnerGbp,

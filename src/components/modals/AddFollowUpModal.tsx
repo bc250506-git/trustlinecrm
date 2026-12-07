@@ -33,6 +33,7 @@ export function AddFollowUpModal({ isOpen, onClose, onSuccess, initialDate }: Ad
     notifications,
   } = useStore();
 
+  const [savingFollowUp, setSavingFollowUp] = useState(false);
   const [formTitle, setFormTitle] = useState("");
   const [formCustomerId, setFormCustomerId] = useState("");
   const [formPropertyId, setFormPropertyId] = useState("");
@@ -92,9 +93,9 @@ export function AddFollowUpModal({ isOpen, onClose, onSuccess, initialDate }: Ad
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formTitle || !formDate) return;
+    if (savingFollowUp || !formTitle.trim() || !formDate) return;
 
     const selectedCustomer = customers.find((c) => c.id === formCustomerId);
     const selectedProperty = properties.find((p) => p.id === formPropertyId);
@@ -104,7 +105,8 @@ export function AddFollowUpModal({ isOpen, onClose, onSuccess, initialDate }: Ad
     const hasSpecificTime = !!formTime.trim();
     const dueAt = combineLocalDateAndTimeToIso(formDate, hasSpecificTime ? formTime : undefined);
 
-    addFollowUp({
+    setSavingFollowUp(true);
+    const saved = await addFollowUp({
       title: formTitle.trim(),
       customerId: formCustomerId || undefined,
       customerName: selectedCustomer ? selectedCustomer.fullName : undefined,
@@ -126,6 +128,8 @@ export function AddFollowUpModal({ isOpen, onClose, onSuccess, initialDate }: Ad
       recurrenceRule: formIsRecurring ? formRecurrenceRule : undefined,
     });
 
+    setSavingFollowUp(false);
+    if (!saved) return;
     onClose();
     if (onSuccess) onSuccess();
   };
@@ -346,6 +350,7 @@ export function AddFollowUpModal({ isOpen, onClose, onSuccess, initialDate }: Ad
             </button>
             <button
               type="submit"
+              disabled={savingFollowUp}
               className="sharp-btn-primary px-5 py-2 font-bold text-white shadow-2xs cursor-pointer text-xs"
             >
               Takvim ve Ajandaya Kaydet

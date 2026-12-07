@@ -1,3 +1,4 @@
+import { isClosingDateAllowed } from "../financeMetrics";
 import { normalizeCurrency } from "../currency";
 import { createClient } from "./client";
 import {
@@ -214,32 +215,78 @@ export async function deletePropertyFromDb(id: string): Promise<boolean> {
 // ==========================================
 // 4. AJANDA & TAKİPLER (FOLLOW UPS)
 // ==========================================
-export async function getFollowUps(): Promise<FollowUp[]> {
+const followUpMetadataPrefix = "[FOLLOW_UP:";
+
+export function decodeFollowUp(row: FollowUp): FollowUp {
+  const feedback = row.feedback ?? "";
+  if (!feedback.startsWith(followUpMetadataPrefix)) return row;
+  const end = feedback.indexOf("]\n");
+  if (end < 0) return row;
+  try {
+    const metadata = JSON.parse(feedback.slice(followUpMetadataPrefix.length, end));
+    return {
+      ...row,
+      isRecurring: metadata.isRecurring,
+      recurrenceRule: metadata.recurrenceRule,
+      recurrenceGroupId: metadata.recurrenceGroupId,
+      recurrenceIndex: metadata.recurrenceIndex,
+      feedback: feedback.slice(end + 2),
+    };
+  } catch {
+    return row;
+  }
+}
+
+function encodeFollowUp(followUp: Partial<FollowUp>) {
+  const { isRecurring, recurrenceRule, recurrenceGroupId, recurrenceIndex, ...columns } = followUp;
+  if (isRecurring || recurrenceGroupId) {
+    columns.feedback = followUpMetadataPrefix + JSON.stringify({
+      isRecurring, recurrenceRule, recurrenceGroupId, recurrenceIndex,
+    }) + "]\n" + (columns.feedback ?? "");
+  }
+  return columns;
+}
+
+export async function getFollowUps(): Promise<FollowUp[] | null> {
   try {
     const { data, error } = await supabase.from("follow_ups").select("*");
-
-    if (error || !data) {
-      return [];
-    }
-    return data as FollowUp[];
+    return error || !data ? null : data.map(decodeFollowUp);
   } catch {
-    return [];
+    return null;
   }
 }
 
-export async function saveFollowUp(followUp: Partial<FollowUp>): Promise<boolean> {
+export async function insertFollowUps(entries: FollowUp[]): Promise<FollowUp[] | null> {
   try {
-    const { error } = await supabase.from("follow_ups").upsert(followUp);
-    return !error;
+    const { data, error } = await supabase.from("follow_ups").insert(entries.map(encodeFollowUp)).select("*");
+    return error || data?.length !== entries.length ? null : data.map(decodeFollowUp);
   } catch {
-    return false;
+    return null;
   }
 }
 
-export async function deleteFollowUpFromDb(id: string): Promise<boolean> {
+export async function updateFollowUpInDb(existing: FollowUp, updates: Partial<FollowUp>): Promise<FollowUp | null> {
   try {
-    const { error } = await supabase.from("follow_ups").delete().eq("id", id);
-    return !error;
+    const payload = "feedback" in updates
+      ? encodeFollowUp({
+          ...updates,
+          isRecurring: existing.isRecurring,
+          recurrenceRule: existing.recurrenceRule,
+          recurrenceGroupId: existing.recurrenceGroupId,
+          recurrenceIndex: existing.recurrenceIndex,
+        })
+      : encodeFollowUp(updates);
+    const { data, error } = await supabase.from("follow_ups").update(payload).eq("id", existing.id).select("*").single();
+    return error || !data ? null : decodeFollowUp(data);
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteFollowUpsFromDb(ids: string[]): Promise<boolean> {
+  try {
+    const { data, error } = await supabase.from("follow_ups").delete().in("id", ids).select("id");
+    return !error && data?.length === ids.length;
   } catch {
     return false;
   }
@@ -345,6 +392,7 @@ export async function getDealForEdit(id: string) {
         currency: data.currency,
         priceCurrency: data.priceCurrency,
         commissionCurrency: data.commissionCurrency,
+        closingDate: data.closingDate,
         agreedPrice: data.agreedPrice,
         commissionExpected: data.commissionExpected,
       },
@@ -356,6 +404,7 @@ export async function getDealForEdit(id: string) {
 
 type DealEditBase = NonNullable<Awaited<ReturnType<typeof getDealForEdit>>>;
 export async function saveDeal(deal: Partial<Deal>, base?: DealEditBase): Promise<boolean> {
+  if (deal.closingDate && !isClosingDateAllowed(deal.closingDate)) return false;
   try {
     const isHist = Boolean(
       deal.isHistorical ||
@@ -406,10 +455,11 @@ export async function saveDeal(deal: Partial<Deal>, base?: DealEditBase): Promis
       } else {
         write = supabase.from("deals").insert(cleanPayload);
       }
-      const { data, error } = await write.select("id,notes,currency,agreedPrice,commissionExpected").single();
+      const { data, error } = await write.select("id,notes,currency,agreedPrice,commissionExpected,closingDate").single();
       if (!error) {
         const saved = readDealMetadata(data?.notes).metadata;
         return data?.id === deal.id && data.currency === commissionCurrency &&
+          (data.closingDate || "") === (deal.closingDate || "") &&
           Number(data.agreedPrice) === Number(deal.agreedPrice) &&
           Number(data.commissionExpected) === Number(deal.commissionExpected) &&
           saved?.priceCurrency === priceCurrency &&
@@ -796,6 +846,10 @@ export async function seedAllDataToSupabase(data: {
   followUps?: FollowUp[];
   users?: User[];
 }): Promise<{ success: boolean; message: string }> {
+  if (data.deals.some((deal) => deal.closingDate && !isClosingDateAllowed(deal.closingDate))) {
+    return { success: false, message: "Geçersiz veya ileri tarihli işlem kapanışı Supabase’e aktarılamaz." };
+  }
+
   try {
     let insertedCounts = 0;
     const errors: string[] = [];
@@ -859,7 +913,7 @@ export async function seedAllDataToSupabase(data: {
     }
 
     if (data.followUps && data.followUps.length > 0) {
-      const { error: followErr } = await supabase.from("follow_ups").upsert(data.followUps);
+      const { error: followErr } = await supabase.from("follow_ups").upsert(data.followUps.map(encodeFollowUp));
       if (followErr) errors.push(`follow_ups: ${followErr.message}`);
       else insertedCounts += data.followUps.length;
     }

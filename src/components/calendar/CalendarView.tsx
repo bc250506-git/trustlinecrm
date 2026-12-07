@@ -100,6 +100,7 @@ export function CalendarView() {
 
   // Görev Düzenleme Modalı State
   const [editingFollowUp, setEditingFollowUp] = useState<FollowUp | null>(null);
+  const [savingFollowUp, setSavingFollowUp] = useState(false);
   const [editFormTitle, setEditFormTitle] = useState("");
   const [editFormKind, setEditFormKind] = useState<
     "call" | "meeting" | "showing" | "office_event" | "other"
@@ -115,22 +116,25 @@ export function CalendarView() {
     setEditFormKind(t.kind);
     const { date: datePart, time: timePart } = extractLocalDateAndTime(t.dueAt);
     setEditFormDate(datePart);
-    setEditFormTime(timePart);
+    setEditFormTime(t.hasSpecificTime === false ? "" : timePart);
     setEditFormStatus(t.status);
     setEditFormFeedback(t.feedback || "");
   };
 
-  const handleSaveFollowUpEdit = (e: React.FormEvent) => {
+  const handleSaveFollowUpEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingFollowUp) return;
-    updateFollowUp(editingFollowUp.id, {
+    if (!editingFollowUp || savingFollowUp || !editFormDate || !editFormTitle.trim()) return;
+    setSavingFollowUp(true);
+    const saved = await updateFollowUp(editingFollowUp.id, {
       title: editFormTitle,
       kind: editFormKind,
       dueAt: combineLocalDateAndTimeToIso(editFormDate, editFormTime),
+      hasSpecificTime: Boolean(editFormTime),
       status: editFormStatus,
       feedback: editFormFeedback,
     });
-    setEditingFollowUp(null);
+    setSavingFollowUp(false);
+    if (saved) setEditingFollowUp(null);
   };
 
   const [currentDate, setCurrentDate] = useState<Date | null>(null);
@@ -152,7 +156,7 @@ export function CalendarView() {
 
   // Yardımcı Tarih Fonksiyonları
   const getTaskDateStr = (f: FollowUp): string => {
-    return f.dueAt ? f.dueAt.split("T")[0] : "";
+    return extractLocalDateAndTime(f.dueAt).date;
   };
 
   const getTaskMonthKey = (f: FollowUp): string => {
@@ -178,26 +182,25 @@ export function CalendarView() {
 
   // Bugün ve Yarın Stringleri
   const now = currentDate || new Date();
-  const todayStr = now.toISOString().split("T")[0];
+  const todayStr = extractLocalDateAndTime(now.toISOString()).date;
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
-  const tomorrowStr = tomorrow.toISOString().split("T")[0];
+  const tomorrowStr = extractLocalDateAndTime(tomorrow.toISOString()).date;
 
   // Geri Alma (Tamamlandı -> Açık / Tamamlanmadı)
-  const handleReopenTask = (id: string) => {
-    updateFollowUp(id, {
+  const handleReopenTask = async (id: string) => {
+    const saved = await updateFollowUp(id, {
       status: "open",
       outcome: "pending",
     });
-    if (lastCompletedTask?.id === id) {
+    if (saved && lastCompletedTask?.id === id) {
       setLastCompletedTask(null);
     }
   };
 
   // Görevi Tamamla
-  const handleCompleteTask = (t: FollowUp) => {
-    completeFollowUp(t.id, "attended", "Görüşme tamamlandı.");
-    setLastCompletedTask(t);
+  const handleCompleteTask = async (t: FollowUp) => {
+    if (await completeFollowUp(t.id, "attended", "Görüşme tamamlandı.")) setLastCompletedTask(t);
   };
 
   // Cari Ay Anahtarı (YYYY-MM)
@@ -212,7 +215,7 @@ export function CalendarView() {
       ? new Date(selectedDate + "T12:00:00")
       : new Date((currentDate || new Date()).getTime());
     base.setDate(base.getDate() - 1);
-    const newStr = base.toISOString().split("T")[0];
+    const newStr = extractLocalDateAndTime(base.toISOString()).date;
     setSelectedDate(newStr);
     setPeriodFilter("CUSTOM_DATE");
     setSelectedMonth("");
@@ -223,7 +226,7 @@ export function CalendarView() {
       ? new Date(selectedDate + "T12:00:00")
       : new Date((currentDate || new Date()).getTime());
     base.setDate(base.getDate() + 1);
-    const newStr = base.toISOString().split("T")[0];
+    const newStr = extractLocalDateAndTime(base.toISOString()).date;
     setSelectedDate(newStr);
     setPeriodFilter("CUSTOM_DATE");
     setSelectedMonth("");
@@ -1167,6 +1170,7 @@ export function CalendarView() {
                 </button>
                 <button
                   type="submit"
+                  disabled={savingFollowUp}
                   className="sharp-btn-primary px-5 py-2 font-bold text-white shadow-2xs cursor-pointer text-xs"
                 >
                   Değişiklikleri Kaydet
@@ -1208,9 +1212,8 @@ export function CalendarView() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  deleteFollowUp(followUpToDelete.id, false);
-                  setFollowUpToDelete(null);
+                onClick={async () => {
+                  if (await deleteFollowUp(followUpToDelete.id, false)) setFollowUpToDelete(null);
                 }}
                 className="px-3 py-2 bg-white border border-rose-300 hover:bg-rose-50 text-rose-700 font-bold text-xs cursor-pointer shadow-2xs"
               >
@@ -1218,9 +1221,8 @@ export function CalendarView() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  deleteFollowUp(followUpToDelete.id, true);
-                  setFollowUpToDelete(null);
+                onClick={async () => {
+                  if (await deleteFollowUp(followUpToDelete.id, true)) setFollowUpToDelete(null);
                 }}
                 className="px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer shadow-xs"
               >
@@ -1235,11 +1237,8 @@ export function CalendarView() {
           title="Ajanda Görevini Sil"
           itemName={followUpToDelete ? followUpToDelete.title : undefined}
           message="Bu ajanda randevusu / takip görevi kalıcı olarak silinecektir."
-          onConfirm={() => {
-            if (followUpToDelete) {
-              deleteFollowUp(followUpToDelete.id);
-              setFollowUpToDelete(null);
-            }
+          onConfirm={async () => {
+            if (followUpToDelete && await deleteFollowUp(followUpToDelete.id)) setFollowUpToDelete(null);
           }}
           onCancel={() => setFollowUpToDelete(null)}
         />

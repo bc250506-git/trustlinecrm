@@ -4,6 +4,7 @@ import { normalizeCurrency } from "@/lib/currency";
 import React, { useState, useRef, useEffect } from "react";
 import { useStore } from "@/lib/store";
 import { Deal, Currency, DealSharingType } from "@/lib/types";
+import { financeDate } from "@/lib/financeMetrics";
 import { DateInput } from "@/components/common/DateInput";
 import {
   X,
@@ -1208,6 +1209,7 @@ export function AddHistoricalDealModal({
                       İşlem / Kapanış Tarihi (GG/AA/YYYY) *
                     </label>
                     <DateInput
+                      max={financeDate()}
                       value={closingDate}
                       onChange={(val) => setClosingDate(val)}
                       required

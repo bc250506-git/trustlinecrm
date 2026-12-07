@@ -71,6 +71,7 @@ export function DateInput({
   const autoId = useId();
   const inputId = id || autoId;
   const pickerRef = useRef<HTMLInputElement>(null);
+  const textRef = useRef<HTMLInputElement>(null);
 
   // Ekranda görüntülenecek GG/AA/YYYY formatındaki metin
   const [displayText, setDisplayText] = useState(() => isoToTr(value));
@@ -79,6 +80,16 @@ export function DateInput({
   useEffect(() => {
     setDisplayText(isoToTr(value));
   }, [value]);
+
+  useEffect(() => {
+    if (!min && !max) return;
+    const date = trToIso(displayText);
+    const message = displayText && !date ? "Geçerli bir tarih girin."
+      : date && max && date > max ? "Tarih izin verilen son günden ileri olamaz."
+      : date && min && date < min ? "Tarih izin verilen ilk günden önce olamaz."
+      : "";
+    textRef.current?.setCustomValidity(message);
+  }, [displayText, min, max]);
 
   // Metin kutusunda tuşlama maskelemesi (GG/AA/YYYY)
   const handleTextChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -152,6 +163,7 @@ export function DateInput({
       } ${className}`}
     >
       <input
+        ref={textRef}
         id={inputId}
         type="text"
         inputMode="numeric"

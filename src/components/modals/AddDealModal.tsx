@@ -21,6 +21,7 @@ import {
 import { AddCustomerModal } from "./AddCustomerModal";
 import { AddPropertyModal } from "./AddPropertyModal";
 import { PhoneInput } from "@/components/common/PhoneInput";
+import { financeDate } from "@/lib/financeMetrics";
 import { DateInput } from "@/components/common/DateInput";
 import { formatPhoneWithPrefix } from "@/lib/formatters";
 import { SearchableSelect, SearchableOption } from "@/components/common/SearchableSelect";
@@ -1044,6 +1045,7 @@ export function AddDealModal({
                 </label>
                 <DateInput
                   required
+                  max={financeDate()}
                   value={formClosingDate}
                   onChange={(val) => setFormClosingDate(val)}
                   className="w-full h-9"

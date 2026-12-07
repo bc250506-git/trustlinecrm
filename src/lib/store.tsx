@@ -1,5 +1,6 @@
 "use client";
 
+import { getDealAdvisors, financeDate, isClosingDateAllowed } from "./financeMetrics";
 import { normalizeCurrency } from "./currency";
 import React, { createContext, useContext, useState, useEffect, useRef } from "react";
 import {
@@ -42,8 +43,10 @@ import {
   deleteRentalFromDb,
   saveMandate,
   deleteMandateFromDb,
-  saveFollowUp,
-  deleteFollowUpFromDb,
+  insertFollowUps,
+  updateFollowUpInDb,
+  deleteFollowUpsFromDb,
+  decodeFollowUp,
   getCustomers,
   getProperties,
   getDeals,
@@ -144,11 +147,11 @@ interface StoreContextType {
   permanentDeleteProperty: (id: string) => boolean;
   emptyTrash: () => Promise<void>;
   togglePropertyShare: (id: string) => void;
-  addFollowUp: (followUp: Omit<FollowUp, "id" | "createdAt">) => void;
-  updateFollowUp: (id: string, updates: Partial<FollowUp>) => void;
-  deleteFollowUp: (id: string, deleteFutureGroup?: boolean) => boolean;
-  postponeFollowUp: (id: string) => void;
-  completeFollowUp: (id: string, outcome: string, feedback?: string) => void;
+  addFollowUp: (followUp: Omit<FollowUp, "id" | "createdAt">) => Promise<boolean>;
+  updateFollowUp: (id: string, updates: Partial<FollowUp>) => Promise<boolean>;
+  deleteFollowUp: (id: string, deleteFutureGroup?: boolean) => Promise<boolean>;
+  postponeFollowUp: (id: string) => Promise<boolean>;
+  completeFollowUp: (id: string, outcome: string, feedback?: string) => Promise<boolean>;
   updateDealStage: (id: string, newStage: "offer" | "won" | "lost", closingNotes?: string) => Promise<boolean>;
   addDeal: (deal: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => Promise<boolean>;
   updateDeal: (id: string, updates: Partial<Deal>, editBase?: Deal) => Promise<boolean>;
@@ -457,6 +460,19 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     return sanitizeLoadedProperties(filteredInit);
   });
 
+  const followUpChangesDuringRead = useRef<Map<string, FollowUp | null> | null>(null);
+  const followUpWrites = useRef(new Set<string>());
+  const commitFollowUpChanges = (changes: ReadonlyMap<string, FollowUp | null>) => {
+    for (const [id, item] of changes) followUpChangesDuringRead.current?.set(id, item);
+    setFollowUps((previous) => {
+      const merged = new Map(previous.map((item) => [item.id, item]));
+      for (const [id, item] of changes) {
+        if (item) merged.set(id, item);
+        else merged.delete(id);
+      }
+      return [...merged.values()];
+    });
+  };
   const [followUps, setFollowUps] = useState<FollowUp[]>(() =>
     loadFromStorage(FOLLOWUPS_STORAGE_KEY, initialFollowUps)
   );
@@ -702,9 +718,8 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       getProperties(),
       getRentals(),
       getMandates(),
-      getFollowUps(),
     ])
-      .then(([custRes, propRes, rentRes, mandRes, followRes]) => {
+      .then(([custRes, propRes, rentRes, mandRes]) => {
         if (!isMounted) return;
         const deletedMandateIds = getDeletedIds(DELETED_MANDATES_KEY);
         const deletedRentalIds = getDeletedIds(DELETED_RENTALS_KEY);
@@ -866,12 +881,6 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
           });
         }
 
-        if (followRes.status === "fulfilled" && followRes.value && followRes.value.length > 0) {
-          setFollowUps(followRes.value);
-          try {
-            localStorage.setItem(FOLLOWUPS_STORAGE_KEY, JSON.stringify(followRes.value));
-          } catch {}
-        }
       })
       .catch((err) => {
         console.warn("Supabase veri senkronizasyonu sırasında hata, yerel veriler korundu:", err);
@@ -985,12 +994,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
               : [newRecord, ...prev];
           });
         } else if (table === "follow_ups" && newRecord) {
-          setFollowUps((prev) => {
-            const exists = prev.some((f) => f.id === newRecord.id);
-            return exists
-              ? prev.map((f) => (f.id === newRecord.id ? { ...f, ...newRecord } : f))
-              : [newRecord, ...prev];
-          });
+          commitFollowUpChanges(new Map([[newRecord.id, decodeFollowUp(newRecord)]]));
         }
       } else if (eventType === "DELETE") {
         const deletedId = (oldRecord as any)?.id;
@@ -1012,7 +1016,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
             addDeletedId(DELETED_MANDATES_KEY, deletedId);
             setMandates((prev) => prev.filter((m) => m.id !== deletedId));
           } else if (table === "follow_ups") {
-            setFollowUps((prev) => prev.filter((f) => f.id !== deletedId));
+            commitFollowUpChanges(new Map([[deletedId, null]]));
           }
         }
       }
@@ -1021,6 +1025,25 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     return () => {
       isMounted = false;
       cleanup();
+    };
+  }, []);
+
+  useEffect(() => {
+    const changes = new Map<string, FollowUp | null>();
+    followUpChangesDuringRead.current = changes;
+    void getFollowUps().then((rows) => {
+      if (followUpChangesDuringRead.current !== changes) return;
+      followUpChangesDuringRead.current = null;
+      if (!rows) return;
+      const merged = new Map(rows.map((item) => [item.id, item]));
+      for (const [id, item] of changes) {
+        if (item) merged.set(id, item);
+        else merged.delete(id);
+      }
+      setFollowUps([...merged.values()]);
+    });
+    return () => {
+      if (followUpChangesDuringRead.current === changes) followUpChangesDuringRead.current = null;
     };
   }, []);
 
@@ -1962,22 +1985,13 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
   // Danışmanın kendi ajanda/takibi (Kimse birbirininkini göremez, ancak OFİS ETKİNLİKLERİ tüm ekibin ajandasında görünür)
   const visibleFollowUps = isBroker
     ? followUps
-    : followUps.filter((f) => f.assignedToId === currentUser.id || f.isOfficeEvent);
+    : followUps.filter((f) => f.assignedToId === currentUser.id || f.createdById === currentUser.id || f.isOfficeEvent);
 
   // Danışmanın kendi satış süreci/kanbanı (Kimse birbirininkini göremez, ancak iç paylaşımlı ortak işlemler her iki danışmanda da görünür)
-  const visibleDeals = isBroker
-    ? deals
-    : deals.filter(
-        (d) =>
-          d.createdById === currentUser.id ||
-          d.partnerAdvisorId === currentUser.id ||
-          (d.createdByName &&
-            currentUser.name &&
-            d.createdByName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()) ||
-          (d.partnerAdvisorName &&
-            currentUser.name &&
-            d.partnerAdvisorName.trim().toLowerCase() === currentUser.name.trim().toLowerCase())
-      );
+  const visibleDeals = isBroker ? deals : deals.filter((deal) => {
+    const { primary, secondary } = getDealAdvisors(deal, users);
+    return primary?.id === currentUser.id || secondary?.id === currentUser.id;
+  });
 
   // Danışmanın kendi kira takibi (HERKES KENDİNİNİNKİNİ GÖRÜR VE YÖNETİR, OFİS DAHİL)
   const isRentalOwner = (r: RentalContract) => {
@@ -2137,24 +2151,15 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       })
     );
 
-    // 3. Sadece bu müşteriye özel açık randevu/takipleri kapat
-    setFollowUps((prev) =>
-      prev.map((f) => {
-        if (f.status === "open" && f.customerId === id) {
-          const upd: FollowUp = {
-            ...f,
-            status: "cancelled",
-            outcome: "uninterested",
-            feedback: f.feedback
-              ? `${f.feedback} (Müşteri silinmesi sebebiyle otomatik kapatıldı)`
-              : "Müşteri silinmesi sebebiyle otomatik kapatıldı",
-          };
-          saveFollowUp(upd).catch(() => {});
-          return upd;
-        }
-        return f;
-      })
-    );
+    for (const task of followUps) {
+      if (task.status === "open" && task.customerId === id) {
+        void updateFollowUp(task.id, {
+          status: "cancelled",
+          outcome: "uninterested",
+          feedback: [task.feedback, "Müşteri silinmesi nedeniyle kapatıldı."].filter(Boolean).join(" "),
+        });
+      }
+    }
 
     return true;
   };
@@ -2324,24 +2329,15 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
         void updateDeal(deal.id, { stage: "lost", closingNotes });
       }
     }
-    // 5. Bu portföye bağlı açık randevu ve takipleri kapat
-    setFollowUps((prev) =>
-      prev.map((f) => {
-        if (f.status === "open" && f.propertyId === id) {
-          const upd: FollowUp = {
-            ...f,
-            status: "cancelled",
-            outcome: "uninterested",
-            feedback: f.feedback
-              ? `${f.feedback} (Portföy silinmesi nedeniyle kapatıldı)`
-              : "Portföy silinmesi nedeniyle kapatıldı",
-          };
-          saveFollowUp(upd).catch(() => {});
-          return upd;
-        }
-        return f;
-      })
-    );
+    for (const task of followUps) {
+      if (task.status === "open" && task.propertyId === id) {
+        void updateFollowUp(task.id, {
+          status: "cancelled",
+          outcome: "uninterested",
+          feedback: [task.feedback, "Portföy silinmesi nedeniyle kapatıldı."].filter(Boolean).join(" "),
+        });
+      }
+    }
 
     return true;
   };
@@ -2389,183 +2385,101 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     saveProperty(updatedProperty).catch(() => {});
   };
 
-  // FollowUp handlers
-  const addFollowUp = (data: Omit<FollowUp, "id" | "createdAt">) => {
-    const baseId = `flw-${Date.now()}`;
-    const nowIso = new Date().toISOString();
-
-    if (data.isRecurring) {
-      const groupId = `rec-group-${Date.now()}`;
-      const rule = data.recurrenceRule || "monthly";
-      const totalOccurrences = 12; // Önümüzdeki 12 periyot için takvime otomatik işle
-      const createdItems: FollowUp[] = [];
-
-      const baseDueDate = new Date(data.dueAt);
-
-      for (let i = 0; i < totalOccurrences; i++) {
-        const itemDate = new Date(baseDueDate.getTime());
-        if (rule === "monthly") {
-          // Her ayın aynı günü (Ay sonu taşmalarını koruyarak)
-          const expectedDay = baseDueDate.getDate();
-          itemDate.setMonth(baseDueDate.getMonth() + i);
-          if (itemDate.getDate() !== expectedDay) {
-            itemDate.setDate(0); // Ay sonu gününe sabitle (örn. 31 Ocak -> 28/29 Şubat)
-          }
-        } else if (rule === "weekly") {
-          // Her haftanın aynı günü
-          itemDate.setDate(baseDueDate.getDate() + i * 7);
-        } else if (rule === "yearly") {
-          // Her yılın aynı günü
-          itemDate.setFullYear(baseDueDate.getFullYear() + i);
-        }
-
-        const item: FollowUp = {
-          ...data,
-          id: i === 0 ? baseId : `${baseId}-${i}`,
-          dueAt: itemDate.toISOString(),
-          isRecurring: true,
-          recurrenceRule: rule,
-          recurrenceGroupId: groupId,
-          recurrenceIndex: i + 1,
-          createdAt: nowIso,
-        };
-        createdItems.push(item);
-      }
-
-      setFollowUps((prev) => [...createdItems, ...prev]);
-      createdItems.forEach((item) => {
-        saveFollowUp(item).catch(() => {});
-      });
-
-      if (typeof window !== "undefined") {
-        try {
-          const currentList = followUps;
-          localStorage.setItem(FOLLOWUPS_STORAGE_KEY, JSON.stringify([...createdItems, ...currentList]));
-        } catch {}
-      }
-
-      if (data.isOfficeEvent) {
-        const newNotif: WorkflowNotification = {
-          id: `notif-office-${Date.now()}`,
-          type: "office_event",
-          title: `🏢 Yeni Tekrarlayan Rutin Ofis Etkinliği: ${data.title}`,
-          message: `${data.createdByName || "Ofis Yönetimi"} tarafından tüm ekibin ajandasına 12 periyotluk rutin etkinlik eklendi.`,
-          targetTab: "calendar",
-          targetId: createdItems[0].id,
-          read: false,
-          createdAt: nowIso,
-          urgency: "high",
-        };
-        setNotifications((prev) => [newNotif, ...prev]);
-      }
-    } else {
-      const newFollowUp: FollowUp = {
-        ...data,
-        id: baseId,
-        createdAt: nowIso,
-      };
-      setFollowUps((prev) => [newFollowUp, ...prev]);
-      saveFollowUp(newFollowUp).catch(() => {});
-
-      if (newFollowUp.isOfficeEvent) {
-        const newNotif: WorkflowNotification = {
-          id: `notif-office-${Date.now()}`,
-          type: "office_event",
-          title: `🏢 Yeni Ofis Etkinliği: ${newFollowUp.title}`,
-          message: `${newFollowUp.createdByName || "Ofis Yönetimi"} tarafından tüm ekibin ajandasına ortak etkinlik/toplantı eklendi.`,
-          targetTab: "calendar",
-          targetId: newFollowUp.id,
-          read: false,
-          createdAt: nowIso,
-          urgency: "high",
-        };
-        setNotifications((prev) => [newNotif, ...prev]);
-      }
-    }
-  };
-
-  const updateFollowUp = (id: string, updates: Partial<FollowUp>) => {
-    const existing = followUps.find((f) => f.id === id);
-    if (existing) {
-      const updated = { ...existing, ...updates };
-      saveFollowUp(updated).catch(() => {});
-    }
-    setFollowUps((prev) =>
-      prev.map((f) => (f.id === id ? { ...f, ...updates } : f))
-    );
-  };
-
-  // PRD 4.6: "Yarına Ertele" butonu (saat/tarih atomik güncellenir)
-  const postponeFollowUp = (id: string) => {
-    setFollowUps((prev) =>
-      prev.map((f) => {
-        if (f.id !== id) return f;
-        const currentDue = new Date(f.dueAt);
-        const tomorrow = new Date();
-        tomorrow.setDate(tomorrow.getDate() + 1);
-        tomorrow.setHours(currentDue.getHours() || 10, currentDue.getMinutes() || 0, 0, 0);
-        const updated: FollowUp = {
-          ...f,
-          dueAt: tomorrow.toISOString(),
-          status: "open",
-        };
-        saveFollowUp(updated).catch(() => {});
-        return updated;
-      })
-    );
-  };
-
-  const completeFollowUp = (id: string, outcome: string, feedback?: string) => {
-    setFollowUps((prev) =>
-      prev.map((f) => {
-        if (f.id !== id) return f;
-        const updated: FollowUp = {
-          ...f,
-          status: "done",
-          outcome: outcome as any,
-          feedback: feedback || f.feedback,
-        };
-        saveFollowUp(updated).catch(() => {});
-        return updated;
-      })
-    );
-  };
-
-  const deleteFollowUp = (id: string, deleteFutureGroup?: boolean): boolean => {
-    const flw = followUps.find((f) => f.id === id);
-    if (!flw) return false;
-    if (!canManageFollowUp(flw)) {
-      alert("Bu takip görevi size ait değildir. Yalnızca sahibi veya ofis silebilir.");
+  const addFollowUp = async (data: Omit<FollowUp, "id" | "createdAt">): Promise<boolean> => {
+    const start = new Date(data.dueAt);
+    if (!data.title.trim() || !Number.isFinite(start.getTime())) {
+      alert("Ajanda kaydı için geçerli bir başlık ve tarih girin.");
       return false;
     }
-    setFollowUps((prev) => {
-      let updated: FollowUp[];
-      if (deleteFutureGroup && flw.recurrenceGroupId) {
-        // Bu ve bu tarihten sonraki aynı gruptaki tüm tekrarları sil
-        updated = prev.filter(
-          (f) => !(f.recurrenceGroupId === flw.recurrenceGroupId && f.dueAt >= flw.dueAt)
-        );
-      } else {
-        updated = prev.filter((f) => f.id !== id);
-      }
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.setItem(FOLLOWUPS_STORAGE_KEY, JSON.stringify(updated));
-        } catch {}
-      }
-      return updated;
-    });
 
-    if (deleteFutureGroup && flw.recurrenceGroupId) {
-      const itemsToDelete = followUps.filter(
-        (f) => f.recurrenceGroupId === flw.recurrenceGroupId && f.dueAt >= flw.dueAt
-      );
-      itemsToDelete.forEach((item) => {
-        deleteFollowUpFromDb(item.id).catch(() => {});
-      });
-    } else {
-      deleteFollowUpFromDb(id).catch(() => {});
+    const baseId = "flw-" + crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const recurrenceRule = data.recurrenceRule ?? "monthly";
+    const entries: FollowUp[] = Array.from({ length: data.isRecurring ? 12 : 1 }, (_, index) => {
+      const dueDate = new Date(start);
+      if (recurrenceRule === "weekly") {
+        dueDate.setDate(start.getDate() + index * 7);
+      } else if (index > 0) {
+        const months = recurrenceRule === "yearly" ? index * 12 : index;
+        dueDate.setDate(1);
+        dueDate.setMonth(start.getMonth() + months);
+        const lastDay = new Date(dueDate.getFullYear(), dueDate.getMonth() + 1, 0).getDate();
+        dueDate.setDate(Math.min(start.getDate(), lastDay));
+      }
+      return {
+        ...data,
+        id: index === 0 ? baseId : baseId + "-" + index,
+        createdAt,
+        dueAt: dueDate.toISOString(),
+        ...(data.isRecurring ? { recurrenceRule, recurrenceGroupId: baseId, recurrenceIndex: index + 1 } : {}),
+      };
+    });
+    const saved = await insertFollowUps(entries);
+    if (!saved) {
+      alert("Ajanda kaydı Supabase’e kaydedilemedi. Form açık kaldı; tekrar deneyebilirsiniz.");
+      return false;
     }
+    commitFollowUpChanges(new Map(saved.map((task) => [task.id, task])));
+    if (data.isOfficeEvent) {
+      const notification: WorkflowNotification = {
+        id: "notif-office-" + baseId,
+        type: "office_event",
+        title: "Yeni Ofis Etkinliği: " + data.title,
+        message: (data.createdByName || "Ofis Yönetimi") + " ekibin ajandasına ortak etkinlik ekledi.",
+        targetTab: "calendar",
+        targetId: baseId,
+        read: false,
+        createdAt,
+        urgency: "high",
+      };
+      setNotifications((previous) => [notification, ...previous]);
+    }
+    return true;
+  };
+
+  const updateFollowUp = async (id: string, updates: Partial<FollowUp>): Promise<boolean> => {
+    const task = followUps.find((item) => item.id === id);
+    if (!task || !canManageFollowUp(task) || followUpWrites.current.has(id)) return false;
+    followUpWrites.current.add(id);
+    const saved = await updateFollowUpInDb(task, updates);
+    followUpWrites.current.delete(id);
+    if (!saved) {
+      alert("Ajanda değişikliği Supabase’e kaydedilemedi. Lütfen tekrar deneyin.");
+      return false;
+    }
+    commitFollowUpChanges(new Map([[id, saved]]));
+    return true;
+  };
+
+  const postponeFollowUp = async (id: string): Promise<boolean> => {
+    const task = followUps.find((item) => item.id === id);
+    if (!task) return false;
+    const currentDue = new Date(task.dueAt);
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(currentDue.getHours(), currentDue.getMinutes(), 0, 0);
+    return updateFollowUp(id, { dueAt: tomorrow.toISOString(), status: "open", outcome: "pending" });
+  };
+
+  const completeFollowUp = (id: string, outcome: string, feedback?: string) =>
+    updateFollowUp(id, { status: "done", outcome: outcome as FollowUp["outcome"], ...(feedback ? { feedback } : {}) });
+
+  const deleteFollowUp = async (id: string, deleteFutureGroup?: boolean): Promise<boolean> => {
+    const task = followUps.find((item) => item.id === id);
+    if (!task) return false;
+    const entries = deleteFutureGroup && task.recurrenceGroupId
+      ? followUps.filter((item) => item.recurrenceGroupId === task.recurrenceGroupId && item.dueAt >= task.dueAt)
+      : [task];
+    if (entries.some((item) => !canManageFollowUp(item) || followUpWrites.current.has(item.id))) return false;
+    const ids = entries.map((item) => item.id);
+    ids.forEach((taskId) => followUpWrites.current.add(taskId));
+    const deleted = await deleteFollowUpsFromDb(ids);
+    ids.forEach((taskId) => followUpWrites.current.delete(taskId));
+    if (!deleted) {
+      alert("Ajanda silme işlemi doğrulanamadı. Lütfen tekrar deneyin.");
+      return false;
+    }
+    commitFollowUpChanges(new Map(ids.map((taskId) => [taskId, null])));
     return true;
   };
 
@@ -2852,6 +2766,10 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
   }
 
   const addDeal = async (dealData: Omit<Deal, "id" | "createdAt"> & { createdAt?: string }) => {
+    if (dealData.closingDate && !isClosingDateAllowed(dealData.closingDate)) {
+      alert("İşlem kapanış tarihi geçerli olmalı ve bugünden ileri olamaz.");
+      return false;
+    }
     let finalCreatedById = isBroker ? dealData.createdById : currentUser.id;
     let finalCreatedByName = isBroker ? dealData.createdByName : currentUser.name;
 
@@ -3010,6 +2928,7 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       (editBase.financeRevision ?? 0) !== (deal.financeRevision ?? 0) ||
       normalizeCurrency(editBase.priceCurrency ?? editBase.currency) !== deal.priceCurrency ||
       normalizeCurrency(editBase.commissionCurrency ?? editBase.currency) !== deal.commissionCurrency ||
+      (editBase.closingDate || "") !== (deal.closingDate || "") ||
       editBase.agreedPrice !== deal.agreedPrice || editBase.commissionExpected !== deal.commissionExpected ||
       (editBase.manualExchangeRate ?? null) !== (deal.manualExchangeRate ?? null)
     )) {
@@ -3073,8 +2992,16 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     }
 
     const updatedDeal: Deal = { ...deal, ...updates, ...extraUpdates, financeRevision: (deal.financeRevision ?? 0) + 1 };
-    if (updatedDeal.stage === "won" && deal.stage !== "won") {
-      updatedDeal.closingDate = updates.closingDate || new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Nicosia" });
+    if (updatedDeal.stage === "won" && !updatedDeal.closingDate) {
+      updatedDeal.closingDate = financeDate();
+    }
+    if (updatedDeal.closingDate && !isClosingDateAllowed(updatedDeal.closingDate)) {
+      alert("İşlem kapanış tarihi geçerli olmalı ve bugünden ileri olamaz.");
+      return false;
+    }
+    if (updatedDeal.closingDate !== deal.closingDate) {
+      updatedDeal.closingRates = undefined;
+      updatedDeal.exchangeRate = undefined;
     }
     if (!await lockClosingRates(updatedDeal)) return false;
     if (!await saveDeal(updatedDeal, base)) {
@@ -3866,6 +3793,14 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
     data: NormalizedBackupData,
     mode: "merge" | "clean"
   ) => {
+    if (data.deals.some((deal) => deal.closingDate && !isClosingDateAllowed(deal.closingDate))) {
+      return {
+        success: false,
+        message: "Yedekte geçersiz veya ileri tarihli işlem kapanışı var. Tarihi düzeltip tekrar deneyin.",
+        stats: { customers: 0, properties: 0, deals: 0, rentals: 0, mandates: 0, followUps: 0 },
+      };
+    }
+
     // 1. Önce kurtarma noktası snapshot'ı al (Güvenlik Protokolü)
     saveSnapshot(
       `Geri Yükleme Öncesi Kurtarma Noktası (${new Date().toLocaleTimeString("tr-TR")})`,
@@ -3906,6 +3841,22 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       finalFollowUps = data.followUps;
     }
 
+    const restored = await seedAllDataToSupabase({
+      customers: finalCustomers,
+      properties: finalProperties,
+      deals: finalDeals,
+      rentals: finalRentals,
+      mandates: finalMandates,
+      followUps: finalFollowUps,
+    });
+    if (!restored.success) {
+      return {
+        success: false,
+        message: restored.message,
+        stats: { customers: 0, properties: 0, deals: 0, rentals: 0, mandates: 0, followUps: 0 },
+      };
+    }
+
     // State'leri güncelle
     setCustomers(finalCustomers);
     setProperties(finalProperties);
@@ -3933,25 +3884,13 @@ function sanitizeLoadedProperties(list: Property[]): Property[] {
       localStorage.setItem(FOLLOWUPS_STORAGE_KEY, JSON.stringify(finalFollowUps));
     } catch {}
 
-    // Supabase Buluta Sessizce Eşitle
-    try {
-      await seedAllDataToSupabase({
-        customers: finalCustomers,
-        properties: finalProperties,
-        deals: finalDeals,
-        rentals: finalRentals,
-        mandates: finalMandates,
-      });
-    } catch (err) {
-      console.warn("Supabase backup sync error:", err);
-    }
 
     return {
       success: true,
       message:
         mode === "merge"
           ? "Eksik veriler mevcut kayıtlarla başarıyla harmanlandı ve geri yüklendi!"
-          : "Sistem, seçilen yedeğin alındığı ana kusursuz olarak geri döndürüldü!",
+          : "Yedekteki kayıtlar Supabase’e kaydedildi.",
       stats: {
         customers: finalCustomers.length,
         properties: finalProperties.length,

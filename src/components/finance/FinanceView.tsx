@@ -125,7 +125,7 @@ export function FinanceView() {
   const [editPartnerPhone, setEditPartnerPhone] = useState("");
   const [editPartnerAdvisorId, setEditPartnerAdvisorId] = useState("");
   const [editStage, setEditStage] = useState<"offer" | "won" | "lost">("offer");
-  const [editPaymentDue, setEditPaymentDue] = useState("");
+  const [editClosingDate, setEditClosingDate] = useState("");
   const [editAdvisorId, setEditAdvisorId] = useState<string>(currentUser.id);
   const [editBrokerApproval, setEditBrokerApproval] = useState(false);
   const [editArchiveUrl, setEditArchiveUrl] = useState<string | undefined>(undefined);
@@ -174,10 +174,7 @@ export function FinanceView() {
   };
 
   const scopedAdvisorId = advisorFilter !== "ALL" ? advisorFilter : isBroker ? undefined : currentUser.id;
-  const visibleDeals = useMemo(() => isBroker ? deals : deals.filter((deal) => {
-    const { primary, secondary } = getDealAdvisors(deal, users);
-    return primary?.id === currentUser.id || secondary?.id === currentUser.id;
-  }), [deals, isBroker, currentUser.id, users]);
+  const visibleDeals = deals;
 
   // Yardımcı: İşlemin sisteme girilme sırası (Oluşturulma zamanı / ID sırası)
   const getDealCreationOrder = useCallback((d: Deal): number => {
@@ -478,9 +475,8 @@ export function FinanceView() {
     setEditPartnerPhone(deal.partnerPhone || "");
     setEditPartnerAdvisorId(deal.partnerAdvisorId || "");
     setEditStage(deal.stage);
-    setEditPaymentDue(
-      deal.paymentDue || deal.closingDate || (deal.createdAt ? deal.createdAt.split("T")[0] : "")
-    );
+    const closingDate = getDealDate(deal);
+    setEditClosingDate(Number.isFinite(closingDate.getTime()) ? financeDate(closingDate) : "");
     const dealAdvisorId =
       !deal.createdById || isOfficeSystemAccount({ id: deal.createdById, name: deal.createdByName })
         ? "usr-volkan"
@@ -664,7 +660,7 @@ export function FinanceView() {
         ? editingDeal.brokerApprovedBy || currentUser.name
         : undefined,
       stage: editStage,
-      paymentDue: editPaymentDue,
+      closingDate: editClosingDate,
       createdById: selectedAdvisor.id,
       createdByName: selectedAdvisor.name,
       archiveDocumentUrl: editArchiveUrl,
@@ -776,7 +772,7 @@ export function FinanceView() {
             <div className="sharp-card p-4 border-t-3 border-t-[#00adb5]">
               <div className="flex items-center justify-between text-xs font-mono mb-2">
                 <span className="font-bold text-[#1d2566] px-2 py-0.5 bg-slate-100 border border-slate-200 uppercase">
-                  {isBroker ? "Toplam Anlaşma" : "Kişisel Kapanan İşlem"}
+                  {hasActiveFilter ? "Filtrelenen Kapanan İşlem" : isBroker ? "Toplam Anlaşma" : "Kişisel Kapanan İşlem"}
                 </span>
                 <TrendingUp className="w-4 h-4 text-[#00adb5]" />
               </div>
@@ -2215,8 +2211,10 @@ export function FinanceView() {
                     İşlem / Kapanış Tarihi
                   </label>
                   <DateInput
-                    value={editPaymentDue}
-                    onChange={(val) => setEditPaymentDue(val)}
+                    value={editClosingDate}
+                    onChange={setEditClosingDate}
+                    max={financeDate()}
+                    required={editStage === "won"}
                     className="w-full"
                   />
                 </div>

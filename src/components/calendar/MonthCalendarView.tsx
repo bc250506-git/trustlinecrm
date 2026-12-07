@@ -7,7 +7,7 @@ import {
   formatFollowUpKind,
   cleanWhatsAppNumber,
   formatPhoneWithPrefix,
-  formatFollowUpTime,
+  formatFollowUpTime, formatFollowUpDate,
 } from "@/lib/formatters";
 import {
   Calendar as CalendarIcon,
@@ -92,7 +92,7 @@ export function MonthCalendarView({ isDashboard = false, onNavigate }: MonthCale
   useEffect(() => {
     // Gerçek cihaz tarihini al ancak 2026 Ekim demo verisi ile uyumlu başlat
     const now = new Date();
-    const iso = now.toISOString().split("T")[0];
+    const iso = formatFollowUpDate(now.toISOString());
     setTodayStr(iso);
   }, []);
 
@@ -159,7 +159,7 @@ export function MonthCalendarView({ isDashboard = false, onNavigate }: MonthCale
   const handleGoToday = () => {
     const now = new Date();
     setViewDate(new Date(now.getFullYear(), now.getMonth(), 1));
-    setSelectedDateStr(now.toISOString().split("T")[0]);
+    setSelectedDateStr(formatFollowUpDate(now.toISOString()));
   };
 
   const handleSelectMonthPill = (key: string) => {
@@ -258,7 +258,7 @@ export function MonthCalendarView({ isDashboard = false, onNavigate }: MonthCale
         if (!matches) return;
       }
 
-      const dateStr = f.dueAt ? f.dueAt.split("T")[0] : "";
+      const dateStr = formatFollowUpDate(f.dueAt);
       if (!dateStr) return;
 
       const list = map.get(dateStr) || [];

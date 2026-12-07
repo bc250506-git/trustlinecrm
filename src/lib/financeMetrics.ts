@@ -14,6 +14,12 @@ export function financeDate(date = new Date()): string {
   return date.toLocaleDateString("sv-SE", { timeZone: "Asia/Nicosia" });
 }
 
+export function isClosingDateAllowed(value: string, today = financeDate()): boolean {
+  const date = value.split("T")[0];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date))) return false;
+  return new Date(date).toISOString().slice(0, 10) === date && date <= today;
+}
+
 export function isDealInPeriod(deal: Deal, months: number | null, monthKey: string | null, now = new Date()): boolean {
   if (!monthKey && months === null) return true;
   const date = getDealDate(deal);

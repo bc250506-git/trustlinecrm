@@ -36,6 +36,7 @@ export function MobileBottomNav({ activeTab, setActiveTab }: MobileBottomNavProp
     properties,
     followUps,
     deals,
+    dealsReadStatus,
     mandates,
     rentals,
     logout,
@@ -92,7 +93,7 @@ export function MobileBottomNav({ activeTab, setActiveTab }: MobileBottomNavProp
       id: "finance" as NavTab,
       label: "Finans",
       icon: Calculator,
-      badge: deals.length > 0 ? deals.length : null,
+      badge: dealsReadStatus === "ready" ? deals.filter((deal) => deal.stage === "won").length : null,
     },
   ];
 

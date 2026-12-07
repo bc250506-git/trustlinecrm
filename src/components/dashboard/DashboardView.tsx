@@ -46,7 +46,7 @@ import {
   formatCustomerCategory,
   formatCustomerTemperature,
   cleanWhatsAppNumber,
-  formatFollowUpTime,
+  formatFollowUpTime, formatFollowUpDate,
 } from "@/lib/formatters";
 
 interface DashboardViewProps {
@@ -112,11 +112,11 @@ export function DashboardView({ onNavigate, onOpenCustomer }: DashboardViewProps
   React.useEffect(() => {
     const now = new Date();
     setCurrentDate(now);
-    const todayStr = now.toISOString().split("T")[0];
+    const todayStr = formatFollowUpDate(now.toISOString());
 
     const overdue = followUps.filter((f) => {
       if (f.status !== "open") return false;
-      const taskDate = f.dueAt.split("T")[0];
+      const taskDate = formatFollowUpDate(f.dueAt);
       return taskDate <= todayStr || new Date(f.dueAt) < now;
     });
 
@@ -217,20 +217,20 @@ export function DashboardView({ onNavigate, onOpenCustomer }: DashboardViewProps
     setPaymentAlerts(payAlerts);
   }, [followUps, customers, rentals, isBroker, currentUser.id]);
 
-  const handleFinishTask = (id: string) => {
+  const handleFinishTask = async (id: string) => {
     const t = followUps.find((f) => f.id === id);
-    completeFollowUp(id, completeOutcome, completeFeedback);
+    if (!await completeFollowUp(id, completeOutcome, completeFeedback)) return;
     setCompletingId(null);
     setCompleteFeedback("");
     if (t) setLastCompletedTask(t);
   };
 
-  const handleReopenTask = (id: string) => {
-    updateFollowUp(id, {
+  const handleReopenTask = async (id: string) => {
+    const saved = await updateFollowUp(id, {
       status: "open",
       outcome: "pending",
     });
-    if (lastCompletedTask?.id === id) {
+    if (saved && lastCompletedTask?.id === id) {
       setLastCompletedTask(null);
     }
   };
@@ -329,10 +329,10 @@ export function DashboardView({ onNavigate, onOpenCustomer }: DashboardViewProps
         const monthlyDealsCount = monthlyDeals.length;
 
         // 4. Bugünkü Randevu / Toplantı / Arama / Etkinlikler
-        const todayStr = now.toISOString().split("T")[0];
+        const todayStr = formatFollowUpDate(now.toISOString());
         const todayEvents = followUps.filter((f) => {
           if (f.status !== "open") return false;
-          const taskDate = f.dueAt.split("T")[0];
+          const taskDate = formatFollowUpDate(f.dueAt);
           return taskDate === todayStr;
         });
         const todayActionCount = todayEvents.length > 0 ? todayEvents.length : overdueAndTodayTasks.length;

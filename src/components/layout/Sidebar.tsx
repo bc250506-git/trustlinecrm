@@ -46,6 +46,7 @@ export function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
     properties,
     followUps,
     deals,
+    dealsReadStatus,
     mandates,
     rentals,
     logout,
@@ -92,11 +93,7 @@ export function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
               m.assignedToName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()))
       ).length;
 
-  const activeDealsCount = isBroker
-    ? deals.length
-    : deals.filter(
-        (d) => d.createdById === currentUser.id || d.partnerAdvisorId === currentUser.id
-      ).length;
+  const activeDealsCount = dealsReadStatus === "ready" ? deals.filter((deal) => deal.stage === "won").length : null;
 
   const navItems = [
     {
